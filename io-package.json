@@ -1,0 +1,91 @@
+{
+	"common": {
+		"name": "pvnode-snow",
+		"version": "0.0.1",
+		"news": {
+			"0.0.1": {
+				"en": "initial release",
+				"de": "Erstveröffentlichung",
+				"ru": "Начальная версия",
+				"pt": "lançamento inicial",
+				"nl": "Eerste uitgave",
+				"fr": "Première version",
+				"it": "Versione iniziale",
+				"es": "Versión inicial",
+				"pl": "Pierwsze wydanie",
+				"uk": "Початкова версія",
+				"zh-cn": "首次出版"
+			}
+		},
+		"titleLang": {
+			"en": "pvnode-snow",
+			"de": "pvnode-snow",
+			"ru": "pvnode-snow",
+			"pt": "pvnode-snow",
+			"nl": "pvnode-snow",
+			"fr": "pvnode-snow",
+			"it": "pvnode-snow",
+			"es": "pvnode-snow",
+			"pl": "pvnode-snow",
+			"uk": "pvnode-snow",
+			"zh-cn": "pvnode-snow"
+		},
+		"desc": {
+			"en": "pvnode-snow",
+			"de": "pvnode-snow",
+			"ru": "pvnode-снег",
+			"pt": "pvnode-snow",
+			"nl": "pvnode-sneeuw",
+			"fr": "pvnode-snow",
+			"it": "pvnode-snow",
+			"es": "pvnode-nieve",
+			"pl": "pvnode-snow",
+			"uk": "pvnode-snow",
+			"zh-cn": "pvnode-snow"
+		},
+		"authors": [
+			"Roland <mail@rolijufer.ch>"
+		],
+		"keywords": [
+			"template",
+			"automation",
+			"IoT",
+			"integration"
+		],
+		"licenseInformation": {
+			"type": "free",
+			"license": "MIT"
+		},
+		"platform": "Javascript/Node.js",
+		"icon": "pvnode-snow.png",
+		"enabled": true,
+		"extIcon": "https://raw.githubusercontent.com/RowleeJ/ioBroker.pvnode-snow/main/admin/pvnode-snow.png",
+		"readme": "https://github.com/RowleeJ/ioBroker.pvnode-snow/blob/main/README.md",
+		"loglevel": "info",
+		"tier": 3,
+		"mode": "daemon",
+		"type": "weather",
+		"compact": true,
+		"connectionType": "cloud",
+		"dataSource": "poll",
+		"adminUI": {
+			"config": "json"
+		},
+		"dependencies": [
+			{
+				"js-controller": ">=6.0.11"
+			}
+		],
+		"globalDependencies": [
+			{
+				"admin": ">=7.0.23"
+			}
+		]
+	},
+	"native": {
+		"option1": true,
+		"option2": "42"
+	},
+	"objects": [],
+	"instanceObjects": []
+}
