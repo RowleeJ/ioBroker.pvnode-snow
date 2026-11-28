@@ -25,8 +25,9 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
 - Base URL: `https://api.pvnode.com/v2`
 - Auth: Header `Authorization: Bearer <API_KEY>`
 - Endpoint: `GET /v2/forecast/{site_id}`
-  - `forecast_days` (Horizont, max. 7, durch Plan begrenzt) – wir verwenden 2 (heute + morgen),
-    konfigurierbar
+  - `forecast_days` (Horizont, max. 7, durch Plan begrenzt) – wir verwenden 7, konfigurierbar.
+    Beobachtet: `forecast_days=2` liefert heute + 2 weitere Tage (3 Tage). Der Wert wird 1:1 an die API
+    gegeben.
   - `past_days` (Standard 0)
   - `include` (wiederholbar): `default` (pv_power in W), `weather`, `irradiance`, `clearsky`, `strings`,
     `variability` (kostenpflichtig, 403 wenn nicht im Plan), `all`. Achtung: Wer nur `weather` anfordert,
@@ -63,7 +64,7 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
 | `apiKey` | Passwort, verschlüsselt | – |
 | `siteId` | Text | `site_EXAMPLE` |
 | `snapshotTime` | Uhrzeit HH:MM | `20:00` |
-| `forecastDays` | Zahl 1–7 | `2` |
+| `forecastDays` | Zahl 1–7 | `7` |
 | `minPollMinutes` | Zahl, Untergrenze zwischen Live-Abrufen | `15` |
 | `minRemainingRequests` | Live-Abrufe stoppen, wenn Restkontingent darunter fällt | `50` |
 | `influxInstance` | Auswahl einer influxdb-Instanz oder leer | leer |
@@ -84,7 +85,7 @@ pvnode-snow.0.
 ├── live.                    ← jeder erfolgreiche Abruf
 │   ├── todayKwh, tomorrowKwh       (number, kWh)
 │   ├── powerNow                    (number, W – Prognosewert des aktuellen 15-Min-Slots)
-│   ├── todayJson, tomorrowJson     (string, JSON-Array [{ts, w}] im 15-Min-Raster)
+│   ├── todayJson, tomorrowJson     (string, JSON-Array [{ts, w}] im 15-Min-Raster, ts in ms)
 ├── frozen.                  ← nur beim Snapshot bzw. um Mitternacht
 │   ├── snapshotAt                  (string, Zeitpunkt des Snapshots)
 │   ├── todayKwh, tomorrowKwh       (number, kWh)  ← tomorrowKwh um 20:00 ist der Wert fürs Batteriemanagement
@@ -109,21 +110,49 @@ und Einheiten.
    leeren bis zum nächsten Snapshot.
 4. **powerNow**: Alle 15 Minuten (zur Viertelstunde) aus der jeweiligen JSON-Reihe den Wert des aktuellen
    Slots setzen – für live, frozen und active. So entsteht in InfluxDB/Grafana die Kurve auch ohne
-   Zukunftswerte.
-5. **snowMode-Wechsel**: `active.*` sofort aus der gewählten Quelle neu befüllen.
+   Zukunftswerte. `powerNow` immer mit dem Zeitstempel des Slots schreiben (`ts` = Slot-Beginn), damit
+   sich laufende Werte und vorab geschriebene Zukunftswerte in InfluxDB exakt überschreiben.
+5. **snowMode-Wechsel**: `active.*` sofort aus der gewählten Quelle neu befüllen. Ab Phase 4 zusätzlich
+   die Zukunftsreihe von `active.powerNow` neu in InfluxDB schreiben.
 6. **Erster Start ohne Snapshot**: `frozen.today*` einmalig aus dem ersten Live-Abruf befüllen und das in
    `info.lastError` vermerken.
 7. **Neustart**: Snapshot-Daten aus den eigenen Datenpunkten wiederherstellen, nicht neu abrufen.
-8. Zeitsteuerung mit `adapter.setTimeout`/`clearTimeout` (bzw. Scheduling, das beim `unload` sauber
+   Ausnahme: Startet der Adapter nach der `snapshotTime` und es gibt keinen Snapshot für morgen, wird der
+   Snapshot sofort nachgeholt.
+8. **Nur heute und morgen werden eingefroren.** Für die Tage ab übermorgen (Zukunftsreihe in InfluxDB)
+   kommen in `frozen` und `active` die Live-Werte.
+9. **`info.lastError`** wird nie geleert, nur durch neue Fehler/Hinweise überschrieben (Format
+   `YYYY-MM-DD HH:MM: <Text>`, Lokalzeit). Ob gerade alles läuft, zeigt `info.connection`.
+10. Zeitsteuerung mit `adapter.setTimeout`/`clearTimeout` (bzw. Scheduling, das beim `unload` sauber
    aufgeräumt wird). Keine hängenden Timer.
 
 ## Grafana / InfluxDB (Phase 4)
 
-Wenn `writeFutureToInflux` aktiv ist: die komplette 15-Min-Reihe (heute + morgen) als Zeitreihe mit
-Zukunfts-Zeitstempeln via `sendTo(influxInstance, 'storeState', …)` in InfluxDB schreiben – getrennt für
-`live.powerNow` und `frozen.powerNow`. Gleiche Zeitstempel überschreiben sich in InfluxDB, Wiederholungen
-sind also unproblematisch. Das genaue Nachrichtenformat und die Voraussetzungen (z.B. ob Logging für den
-Datenpunkt aktiviert sein muss) in der Doku des ioBroker.influxdb-Adapters prüfen, bevor du es umsetzt.
+Vorhanden: InfluxDB 2. Bisher schreibt der Adapter pvforecast die Prognose für 7 Tage als Zukunftswerte in
+den Datenpunkt `pvforecast.0.summary.power`. Unser Adapter macht es genauso, damit in Grafana nur der
+Datenpunkt (Measurement) getauscht werden muss.
+
+So macht es pvforecast (geprüft im Quellcode `main.js`, `addToInfluxDB`, github.com/iobroker-community-adapters/ioBroker.pvforecast):
+- Pro Zeitpunkt ein Aufruf `sendToAsync(influxInstance, 'storeState', { id: '<namespace>.summary.power',
+  state: { ts: <ms>, val: <Wert>, ack: true, from: 'system.adapter.<namespace>' } })`, kein `q`.
+- Instanzname ohne Präfix wird zu `influxdb.<n>` ergänzt; leere Instanz → nichts schreiben.
+- Alle Zeitpunkte der Prognose (bis 7 Tage), bei jeder Aktualisierung erneut (alle 15 min). Alte Werte
+  werden nicht gelöscht, gleiche Zeitstempel überschreiben sich in InfluxDB.
+- Logging muss für die ID nicht aktiviert sein (Doku ioBroker.influxdb: storeState-IDs werden nicht gegen die
+  ioBroker-Datenbank geprüft). Kein `rules: true` verwenden (Fehler bei IDs ohne Logging-Einstellungen).
+- Einheit: pvforecast schreibt standardmässig kW. Bei Roland ist „Watt statt kW“ (`watt_kw`) aktiv → **W**,
+  passt zu unserem `powerNow` in W.
+
+Umsetzung bei uns (wenn `writeFutureToInflux` aktiv und `influxInstance` gesetzt):
+- Die komplette 15-Min-Reihe aller gelieferten Tage (bis 7) als Zukunftswerte schreiben, getrennt für
+  `live.powerNow`, `frozen.powerNow` und `active.powerNow` (die gleichen IDs, die `powerNow` laufend schreibt).
+  `frozen` = eingefroren für heute/morgen, Live-Werte ab übermorgen. In Grafana `pvforecast.0.summary.power`
+  durch `pvnode-snow.0.active.powerNow` ersetzen.
+- Zeitstempel = Slot-Beginn in ms (siehe Logik 4), damit laufende Werte die Zukunftswerte exakt überschreiben.
+- Bei snowMode-Wechsel die Reihe von `active.powerNow` sofort neu schreiben.
+- Vor der Umsetzung prüfen: Werden `ack`/`from`/`q` in InfluxDB 2 als Fields oder als Tags gespeichert?
+  Als Tags würden abweichende Werte (z.B. `from`) eigene Serien erzeugen statt zu überschreiben, also
+  `ack`/`from` identisch zu den laufenden `setState`-Werten halten.
 
 ## Phasen
 
