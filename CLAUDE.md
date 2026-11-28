@@ -13,7 +13,7 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
   Freigabe warten.
 - Kleine, nachvollziehbare Commits mit deutschen Commit-Messages.
 - Code und Code-Kommentare auf Englisch (ioBroker-Konvention). Admin-UI-Texte in Deutsch und Englisch.
-- JavaScript (kein TypeScript), Node.js >= 20, keine unnötigen Abhängigkeiten. HTTP mit dem eingebauten
+- JavaScript (kein TypeScript), Node.js >= 22, keine unnötigen Abhängigkeiten. HTTP mit dem eingebauten
   `fetch` von Node.
 - Der API-Key darf NIE im Code, in Tests, Logs oder Commits landen. Er gehört verschlüsselt in die
   Adapter-Konfiguration (`encryptedNative` + `protectedNative` in io-package.json).
