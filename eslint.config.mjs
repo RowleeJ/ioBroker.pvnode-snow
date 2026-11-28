@@ -25,6 +25,9 @@ export default [
 		// you may disable some 'jsdoc' warnings - but using jsdoc is highly recommended
 		// as this improves maintainability. jsdoc warnings will not block build process.
 		rules: {
+			// This is a JavaScript project: @typedef/@type/@property are needed for type checking and must not be
+			// removed by `eslint --fix` (the default config treats them as redundant, as in TypeScript).
+			'jsdoc/check-tag-names': ['warn', { typed: false }],
 			// 'jsdoc/require-jsdoc': 'off',
 			// 'jsdoc/require-param': 'off',
 			// 'jsdoc/require-param-description': 'off',
