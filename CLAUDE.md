@@ -62,7 +62,7 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
 | Feld | Typ | Standard |
 |---|---|---|
 | `apiKey` | Passwort, verschlüsselt | – |
-| `siteId` | Text | `site_EXAMPLE` |
+| `siteId` | Text | leer (muss eingetragen werden) |
 | `snapshotTime` | Uhrzeit HH:MM | `20:00` |
 | `forecastDays` | Zahl 1–7 | `7` |
 | `minPollMinutes` | Zahl, Untergrenze zwischen Live-Abrufen | `15` |

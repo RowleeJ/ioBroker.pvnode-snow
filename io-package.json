@@ -86,7 +86,7 @@
 	},
 	"native": {
 		"apiKey": "",
-		"siteId": "site_EXAMPLE",
+		"siteId": "",
 		"snapshotTime": "20:00",
 		"forecastDays": 7,
 		"minPollMinutes": 15,
