@@ -18,6 +18,14 @@ const {
 const { parseHhMm, nextLocalTime, slotStart, nextQuarterHour, formatLocal } = require('./lib/timeUtils');
 const { dayFromForecast, dayFromStates, reconcileFrozen, needsCatchUpSnapshot } = require('./lib/frozenLogic');
 const { OBJECTS } = require('./lib/stateDefs');
+const {
+	forecastSeries,
+	composeFrozenSeries,
+	futurePoints,
+	changedPoints,
+	toStoreStateMessage,
+	normalizeInstance,
+} = require('./lib/influxSeries');
 
 const TIME_ZONE = DEFAULT_TIME_ZONE;
 const CONFIG_ERROR_RETRY_MS = 60 * 60 * 1000;
@@ -30,6 +38,9 @@ const MIDNIGHT = { hh: 0, mm: 0 };
  * slot / day (Node timers may fire a millisecond early).
  */
 const TIMER_SLACK_MS = 1000;
+const INFLUX_TIMEOUT_MS = 30000;
+/** Series written to InfluxDB: <channel>.powerNow */
+const INFLUX_SERIES = ['live', 'frozen', 'active'];
 
 /**
  * @typedef {import('./lib/frozenLogic').Day} Day
@@ -64,6 +75,15 @@ class PvnodeSnow extends utils.Adapter {
 		this.snowMode = false;
 		this.snapshotRunning = false;
 		this.snapshotTime = DEFAULT_SNAPSHOT_TIME;
+		/** @type {string|null} influxdb instance for future values, null = disabled */
+		this.influxInstance = null;
+		/** @type {Map<string, Map<number, number>>} last values written to InfluxDB per state id (ts -> W) */
+		this.influxWritten = new Map();
+		/** @type {Set<string>} series waiting to be written */
+		this.influxPending = new Set();
+		/** @type {Promise<void> | null} running InfluxDB write loop */
+		this.influxLoop = null;
+		this.influxLastError = '';
 
 		this.on('ready', this.onReady.bind(this));
 		this.on('stateChange', this.onStateChange.bind(this));
@@ -102,6 +122,7 @@ class PvnodeSnow extends utils.Adapter {
 		this.scheduleMidnight();
 		this.scheduleQuarterHour();
 		this.scheduleSnapshot();
+		this.setupInflux();
 
 		const catchUp = needsCatchUpSnapshot(this.frozen, Date.now(), this.snapshotTime, TIME_ZONE);
 		await this.pollLive();
@@ -196,6 +217,7 @@ class PvnodeSnow extends utils.Adapter {
 			await this.writeLive();
 			await this.ensureFrozenToday();
 			await this.updateActive();
+			void this.requestInflux(INFLUX_SERIES);
 			return forecast;
 		} catch (err) {
 			if (!this.unloading) {
@@ -371,6 +393,7 @@ class PvnodeSnow extends utils.Adapter {
 		this.frozen = { ...this.frozen, tomorrow: day, snapshotAt: new Date().toISOString() };
 		await this.writeFrozen();
 		await this.updateActive();
+		void this.requestInflux(INFLUX_SERIES);
 	}
 
 	/**
@@ -408,6 +431,7 @@ class PvnodeSnow extends utils.Adapter {
 			await this.ensureFrozenToday();
 		}
 		await this.updateActive();
+		void this.requestInflux(INFLUX_SERIES);
 	}
 
 	// ---------------------------------------------------------------------------------------------
@@ -536,10 +560,124 @@ class PvnodeSnow extends utils.Adapter {
 	}
 
 	/**
-	 * Hook for phase 4: rewrite the future series of active.powerNow in InfluxDB.
+	 * Called after a snowMode change: rewrite the future series of active.powerNow in InfluxDB.
 	 */
 	async onActiveChanged() {
-		// implemented in phase 4
+		await this.requestInflux(['active']);
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// InfluxDB future values (same approach as ioBroker.pvforecast with summary.power)
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Reads the InfluxDB configuration and logs whether future values are written.
+	 */
+	setupInflux() {
+		if (!this.config.writeFutureToInflux) {
+			return;
+		}
+		this.influxInstance = normalizeInstance(this.config.influxInstance);
+		if (!this.influxInstance) {
+			this.log.warn('"Write future values to InfluxDB" is enabled, but no InfluxDB instance is selected');
+			return;
+		}
+		this.log.info(
+			`InfluxDB future values enabled - writing to ${this.influxInstance} ` +
+				`(${this.namespace}.{${INFLUX_SERIES.join(',')}}.powerNow)`,
+		);
+	}
+
+	/**
+	 * Requests writing the given series. Only one write loop runs at a time; series requested
+	 * while it runs are written in its next round, so messages never overtake each other.
+	 *
+	 * @param {string[]} series channels ('live', 'frozen', 'active')
+	 * @returns {Promise<void>} resolves when all pending series are written (or failed)
+	 */
+	requestInflux(series) {
+		if (!this.influxInstance || this.unloading) {
+			return Promise.resolve();
+		}
+		series.forEach(s => this.influxPending.add(s));
+		if (!this.influxLoop) {
+			this.influxLoop = this.runInfluxLoop().finally(() => {
+				this.influxLoop = null;
+			});
+		}
+		return this.influxLoop;
+	}
+
+	/**
+	 * Writes pending series until nothing is pending any more.
+	 */
+	async runInfluxLoop() {
+		while (this.influxPending.size > 0 && !this.unloading) {
+			const series = INFLUX_SERIES.filter(s => this.influxPending.has(s));
+			this.influxPending.clear();
+			for (const s of series) {
+				await this.writeInfluxSeries(s);
+			}
+		}
+	}
+
+	/**
+	 * Builds the series of one channel from the current slot on and sends new or changed points
+	 * via storeState. On failure nothing is remembered, so the points are sent again next time.
+	 *
+	 * @param {string} channel 'live', 'frozen' or 'active'
+	 */
+	async writeInfluxSeries(channel) {
+		const instance = this.influxInstance;
+		if (!instance) {
+			return;
+		}
+		const id = `${this.namespace}.${channel}.powerNow`;
+		const useFrozen = channel === 'frozen' || (channel === 'active' && this.snowMode);
+		const series = useFrozen
+			? composeFrozenSeries(this.frozen, this.lastForecast)
+			: forecastSeries(this.lastForecast);
+		const fromTs = slotStart(Date.now());
+
+		const written = this.influxWritten.get(id) || new Map();
+		for (const ts of written.keys()) {
+			if (ts < fromTs) {
+				written.delete(ts);
+			}
+		}
+		const points = changedPoints(futurePoints(series, fromTs), written);
+		if (points.length === 0) {
+			return;
+		}
+
+		try {
+			const result = await this.sendToAsync(
+				instance,
+				'storeState',
+				toStoreStateMessage(id, points, `system.adapter.${this.namespace}`),
+				{ timeout: INFLUX_TIMEOUT_MS },
+			);
+			const response = /** @type {Record<string, any> | undefined} */ (result);
+			if (!response || response.error) {
+				const details =
+					response && Array.isArray(response.errors) ? `: ${response.errors.slice(0, 3).join(', ')}` : '';
+				throw new Error(`${response ? response.error : 'no response'}${details}`);
+			}
+			points.forEach(p => written.set(p.ts, p.w));
+			this.influxWritten.set(id, written);
+			this.influxLastError = '';
+			this.log.debug(`InfluxDB: wrote ${points.length} future values for ${id}`);
+		} catch (err) {
+			if (this.unloading) {
+				return;
+			}
+			const message = `InfluxDB storeState to ${instance} failed for ${id}: ${err instanceof Error ? err.message : String(err)}`;
+			if (message !== this.influxLastError) {
+				// warn only once per distinct error to keep the log readable
+				this.influxLastError = message;
+				this.log.warn(`${message} - will retry with the next update`);
+			}
+		}
 	}
 
 	// ---------------------------------------------------------------------------------------------

@@ -30,7 +30,7 @@ Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 | Min. poll interval | Lower limit between live requests (min) / Untergrenze zwischen Live-Abrufen | 15 |
 | Min. remaining requests | Live requests pause below this quota / Live-Abrufe pausieren unter diesem Restkontingent | 50 |
 | Snapshot time | Time of the daily snapshot / Zeitpunkt des Snapshots | 20:00 |
-| InfluxDB instance / future values | Future values for Grafana (from phase 4) / Zukunftswerte für Grafana (ab Phase 4) | – |
+| InfluxDB instance / future values | Future values for Grafana / Zukunftswerte für Grafana | – |
 
 The adapter polls at `next_poll_at` recommended by pvnode, but not more often than the minimum interval.
 Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber nie öfter als das Mindestintervall.
@@ -56,6 +56,27 @@ Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber ni
 
 `powerNow` is written every 15 minutes with the timestamp of the slot start (xx:00, xx:15, …).
 `powerNow` wird alle 15 Minuten mit dem Zeitstempel des Slot-Beginns geschrieben.
+
+### Grafana / InfluxDB
+
+With *Write future values to InfluxDB* and an InfluxDB instance selected, the adapter writes the complete
+15-minute forecast (all days delivered by pvnode, unit W) with future timestamps into InfluxDB, like
+ioBroker.pvforecast does with `summary.power`. The measurements are
+
+- `pvnode-snow.0.live.powerNow` – live forecast
+- `pvnode-snow.0.frozen.powerNow` – frozen today/tomorrow, live values from the day after tomorrow
+- `pvnode-snow.0.active.powerNow` – `snowMode ? frozen : live`
+
+Values are written from the current 15-minute slot onwards; the past is not changed, so switching the snow mode
+only changes the future. Logging does not have to be enabled for these states. To switch an existing Grafana
+panel from pvforecast, replace the measurement `pvforecast.0.summary.power` with `pvnode-snow.0.active.powerNow`
+(field `value`).
+
+Mit *Zukunftswerte in InfluxDB schreiben* und einer gewählten InfluxDB-Instanz schreibt der Adapter die komplette
+15-Minuten-Prognose (alle von pvnode gelieferten Tage, Einheit W) mit Zukunfts-Zeitstempeln in InfluxDB – wie
+ioBroker.pvforecast mit `summary.power`. Geschrieben wird ab dem aktuellen Slot, die Vergangenheit bleibt
+unverändert. Logging muss für die Datenpunkte nicht aktiviert sein. Für ein bestehendes Grafana-Panel genügt es,
+das Measurement `pvforecast.0.summary.power` durch `pvnode-snow.0.active.powerNow` zu ersetzen (Field `value`).
 
 ### How it works / Ablauf
 

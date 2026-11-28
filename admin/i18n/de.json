@@ -16,7 +16,7 @@
 	"snapshotTime_help": "Zeitpunkt, an dem die Prognose für morgen eingefroren wird",
 	"snapshotTime_invalid": "Bitte eine Uhrzeit im Format HH:MM eingeben",
 	"influxInstance": "InfluxDB-Instanz",
-	"influxInstance_help": "Instanz für Prognose-Zukunftswerte (aktiv ab Phase 4)",
+	"influxInstance_help": "Instanz für Prognose-Zukunftswerte",
 	"writeFutureToInflux": "Zukunftswerte in InfluxDB schreiben",
-	"writeFutureToInflux_help": "Schreibt die komplette 15-Minuten-Reihe mit Zukunfts-Zeitstempeln (aktiv ab Phase 4)"
+	"writeFutureToInflux_help": "Schreibt die komplette 15-Minuten-Reihe mit Zukunfts-Zeitstempeln"
 }

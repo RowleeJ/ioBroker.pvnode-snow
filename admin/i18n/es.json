@@ -16,7 +16,7 @@
 	"snapshotTime_help": "Time at which the forecast for tomorrow is frozen",
 	"snapshotTime_invalid": "Please enter a time in the format HH:MM",
 	"influxInstance": "InfluxDB instance",
-	"influxInstance_help": "Instance for future forecast values (active from phase 4)",
+	"influxInstance_help": "Instance for future forecast values",
 	"writeFutureToInflux": "Write future values to InfluxDB",
-	"writeFutureToInflux_help": "Writes the complete 15-minute series with future timestamps (active from phase 4)"
+	"writeFutureToInflux_help": "Writes the complete 15-minute series with future timestamps"
 }
