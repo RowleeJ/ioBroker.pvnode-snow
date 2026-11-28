@@ -1,26 +1,116 @@
 {
 	"i18n": true,
-	"type": "panel",
+	"type": "tabs",
 	"items": {
-		"option1": {
-			"type": "checkbox",
-			"label": "option1",
-			"newLine": true,
-			"xs": 12,
-			"sm": 12,
-			"md": 6,
-			"lg": 4,
-			"xl": 4
+		"tabConnection": {
+			"type": "panel",
+			"label": "tab_connection",
+			"items": {
+				"apiKey": {
+					"type": "password",
+					"label": "apiKey",
+					"help": "apiKey_help",
+					"repeat": false,
+					"visible": true,
+					"newLine": true,
+					"xs": 12,
+					"sm": 12,
+					"md": 6,
+					"lg": 4,
+					"xl": 4
+				},
+				"siteId": {
+					"type": "text",
+					"label": "siteId",
+					"help": "siteId_help",
+					"newLine": true,
+					"xs": 12,
+					"sm": 12,
+					"md": 6,
+					"lg": 4,
+					"xl": 4
+				},
+				"forecastDays": {
+					"type": "number",
+					"label": "forecastDays",
+					"help": "forecastDays_help",
+					"min": 1,
+					"max": 7,
+					"newLine": true,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 2,
+					"xl": 2
+				},
+				"minPollMinutes": {
+					"type": "number",
+					"label": "minPollMinutes",
+					"help": "minPollMinutes_help",
+					"min": 5,
+					"max": 360,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 2,
+					"xl": 2
+				},
+				"minRemainingRequests": {
+					"type": "number",
+					"label": "minRemainingRequests",
+					"help": "minRemainingRequests_help",
+					"min": 0,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 2,
+					"xl": 2
+				}
+			}
 		},
-		"option2": {
-			"type": "text",
-			"label": "option2",
-			"newLine": true,
-			"xs": 12,
-			"sm": 12,
-			"md": 6,
-			"lg": 4,
-			"xl": 4
+		"tabSnapshot": {
+			"type": "panel",
+			"label": "tab_snapshot",
+			"items": {
+				"snapshotTime": {
+					"type": "text",
+					"label": "snapshotTime",
+					"help": "snapshotTime_help",
+					"validator": "/^([01]\\d|2[0-3]):[0-5]\\d$/.test(data.snapshotTime)",
+					"validatorErrorText": "snapshotTime_invalid",
+					"validatorNoSaveOnError": true,
+					"newLine": true,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 2,
+					"xl": 2
+				},
+				"influxInstance": {
+					"type": "instance",
+					"label": "influxInstance",
+					"help": "influxInstance_help",
+					"adapter": "influxdb",
+					"short": true,
+					"allowDeactivate": true,
+					"newLine": true,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 3,
+					"xl": 3
+				},
+				"writeFutureToInflux": {
+					"type": "checkbox",
+					"label": "writeFutureToInflux",
+					"help": "writeFutureToInflux_help",
+					"xs": 12,
+					"sm": 6,
+					"md": 6,
+					"lg": 4,
+					"xl": 4
+				}
+			}
 		}
 	}
 }

@@ -1,5 +1,22 @@
 {
 	"pvnode-snow adapter settings": "Adaptereinstellungen für pvnode-snow",
-	"option1": "Option1",
-	"option2": "Option2"
+	"tab_connection": "Verbindung",
+	"tab_snapshot": "Snapshot & InfluxDB",
+	"apiKey": "API-Key",
+	"apiKey_help": "pvnode API-Key (wird verschlüsselt gespeichert)",
+	"siteId": "Site-ID",
+	"siteId_help": "pvnode Site-ID, z.B. site_…",
+	"forecastDays": "Prognosetage",
+	"forecastDays_help": "Wert für forecast_days, der an pvnode gesendet wird (1–7)",
+	"minPollMinutes": "Minimaler Abrufabstand (min)",
+	"minPollMinutes_help": "Untergrenze zwischen zwei Live-Abrufen",
+	"minRemainingRequests": "Minimales Restkontingent",
+	"minRemainingRequests_help": "Live-Abrufe stoppen, wenn das Restkontingent unter diesen Wert fällt",
+	"snapshotTime": "Snapshot-Zeit (HH:MM)",
+	"snapshotTime_help": "Zeitpunkt, an dem die Prognose für morgen eingefroren wird (aktiv ab Phase 3)",
+	"snapshotTime_invalid": "Bitte eine Uhrzeit im Format HH:MM eingeben",
+	"influxInstance": "InfluxDB-Instanz",
+	"influxInstance_help": "Instanz für Prognose-Zukunftswerte (aktiv ab Phase 4)",
+	"writeFutureToInflux": "Zukunftswerte in InfluxDB schreiben",
+	"writeFutureToInflux_help": "Schreibt die komplette 15-Minuten-Reihe mit Zukunfts-Zeitstempeln (aktiv ab Phase 4)"
 }
