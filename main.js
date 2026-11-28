@@ -1,15 +1,25 @@
 'use strict';
 
 /*
- * Created with @iobroker/create-adapter v3.1.5
+ * ioBroker adapter pvnode-snow
+ * PV forecast from pvnode (API v2) with a frozen evening snapshot.
  */
 
-// The adapter-core module gives you access to the core ioBroker functions
-// you need to create an adapter
 const utils = require('@iobroker/adapter-core');
+const { fetchForecast, PvnodeApiError, DEFAULT_TIME_ZONE } = require('./lib/pvnodeClient');
+const {
+	MAX_POLL_DELAY_MS,
+	todayTomorrow,
+	toJsonSeries,
+	currentSlotValue,
+	computeNextPollDelay,
+	quotaBlockedUntil,
+	resetTime,
+} = require('./lib/forecastUtils');
+const { OBJECTS } = require('./lib/stateDefs');
 
-// Load your modules here, e.g.:
-// const fs = require('fs');
+const TIME_ZONE = DEFAULT_TIME_ZONE;
+const CONFIG_ERROR_RETRY_MS = 60 * 60 * 1000;
 
 class PvnodeSnow extends utils.Adapter {
 	/**
@@ -20,10 +30,15 @@ class PvnodeSnow extends utils.Adapter {
 			...options,
 			name: 'pvnode-snow',
 		});
+		this.pollTimer = undefined;
+		this.unloading = false;
+		this.quotaWarned = false;
+		/** Live polls are not allowed before this time (ms), e.g. quota exhausted. */
+		this.blockedUntil = 0;
+		/** Last successful forecast, kept in memory for the snapshot logic (phase 3). */
+		this.lastForecast = null;
+
 		this.on('ready', this.onReady.bind(this));
-		this.on('stateChange', this.onStateChange.bind(this));
-		// this.on('objectChange', this.onObjectChange.bind(this));
-		// this.on('message', this.onMessage.bind(this));
 		this.on('unload', this.onUnload.bind(this));
 	}
 
@@ -31,61 +46,190 @@ class PvnodeSnow extends utils.Adapter {
 	 * Is called when databases are connected and adapter received configuration.
 	 */
 	async onReady() {
-		// Initialize your adapter here
+		await this.setState('info.connection', false, true);
+		await this.createObjects();
 
-		// The adapters config (in the instance object everything under the attribute "native") is accessible via
-		// this.config:
-		this.log.debug('config option1: ${this.config.option1}');
-		this.log.debug('config option2: ${this.config.option2}');
+		const { apiKey, siteId } = this.config;
+		if (!apiKey || !siteId) {
+			const msg = !apiKey ? 'No API key configured' : 'No site ID configured';
+			this.log.error(`${msg} - please check the adapter configuration`);
+			await this.setState('info.lastError', msg, true);
+			return;
+		}
 
-		/*
-		For every state in the system there has to be also an object of type state
-		Here a simple template for a boolean variable named "testVariable"
-		Because every adapter instance uses its own unique namespace variable names can't collide with other adapters variables
+		await this.pollLive();
+	}
 
-		IMPORTANT: State roles should be chosen carefully based on the state's purpose.
-		           Please refer to the state roles documentation for guidance:
-		           https://www.iobroker.net/#en/documentation/dev/stateroles.md
-		*/
-		await this.setObjectNotExistsAsync('testVariable', {
-			type: 'state',
-			common: {
-				name: 'testVariable',
-				type: 'boolean',
-				role: 'indicator',
-				read: true,
-				write: true,
-			},
-			native: {},
-		});
+	/**
+	 * Creates or updates all objects defined in lib/stateDefs.js.
+	 */
+	async createObjects() {
+		for (const obj of OBJECTS) {
+			await this.extendObject(obj.id, { type: obj.type, common: obj.common, native: {} });
+		}
+	}
 
-		// In order to get state updates, you need to subscribe to them. The following line adds a subscription for our variable we have created above.
-		this.subscribeStates('testVariable');
-		// You can also add a subscription for multiple states. The following line watches all states starting with "lights."
-		// this.subscribeStates('lights.*');
-		// Or, if you really must, you can also watch all states. Don't do this if you don't need to. Otherwise this will cause a lot of unnecessary load on the system:
-		// this.subscribeStates('*');
+	/**
+	 * Fetches the live forecast, writes live.* / info.* and schedules the next poll.
+	 */
+	async pollLive() {
+		const waitMs = this.blockedUntil - Date.now();
+		if (waitMs > 0) {
+			// Still blocked (quota) - only re-arm the timer, do not call the API
+			this.schedulePoll(waitMs);
+			return;
+		}
+		this.blockedUntil = 0;
 
-		/*
-			setState examples
-			you will notice that each setState will cause the stateChange event to fire (because of above subscribeStates cmd)
-		*/
-		// the variable testVariable is set to true as command (ack=false)
-		await this.setState('testVariable', true);
+		let delay;
+		try {
+			const { forecast, quota } = await fetchForecast({
+				apiKey: this.config.apiKey,
+				siteId: this.config.siteId,
+				forecastDays: this.config.forecastDays,
+				timeZone: TIME_ZONE,
+			});
+			if (this.unloading) {
+				return;
+			}
+			this.lastForecast = forecast;
+			await this.writeLive(forecast);
+			await this.writeInfo(forecast, quota);
 
-		// same thing, but the value is flagged "ack"
-		// ack should be always set to true if the value is received from or acknowledged from the target system
-		await this.setState('testVariable', { val: true, ack: true });
+			const now = Date.now();
+			const blockedUntil = quotaBlockedUntil(quota, this.config.minRemainingRequests, now);
+			if (blockedUntil !== null) {
+				this.blockedUntil = blockedUntil;
+				delay = blockedUntil - now;
+				if (!this.quotaWarned) {
+					this.log.warn(
+						`Remaining quota ${quota.remaining} is below ${this.config.minRemainingRequests} - pausing live polls until ${new Date(blockedUntil).toISOString()}`,
+					);
+					this.quotaWarned = true;
+				}
+			} else {
+				this.quotaWarned = false;
+				delay = computeNextPollDelay({
+					nextPollAt: forecast.nextPollAt,
+					now,
+					minPollMinutes: this.config.minPollMinutes,
+				});
+			}
+		} catch (err) {
+			if (this.unloading) {
+				return;
+			}
+			delay = await this.handlePollError(err);
+		}
+		this.schedulePoll(delay);
+	}
 
-		// same thing, but the state is deleted after 30s (getState will return null afterwards)
-		await this.setState('testVariable', { val: true, ack: true, expire: 30 });
+	/**
+	 * Writes the live.* states for today and tomorrow.
+	 *
+	 * @param {import('./lib/pvnodeClient').Forecast} forecast transformed forecast
+	 */
+	async writeLive(forecast) {
+		const now = Date.now();
+		const { today, tomorrow } = todayTomorrow(now, TIME_ZONE);
+		const todayData = forecast.days[today];
+		const tomorrowData = forecast.days[tomorrow];
+		if (!todayData || !tomorrowData) {
+			this.log.warn(`Forecast does not contain ${!todayData ? `today (${today})` : `tomorrow (${tomorrow})`}`);
+		}
 
-		// examples for the checkPassword/checkGroup functions
-		const pwdResult = await this.checkPasswordAsync('admin', 'iobroker');
-		this.log.info(`check user admin pw iobroker: ${pwdResult}`);
+		await this.setStateChangedAsync('live.todayKwh', todayData ? todayData.kwh : null, true);
+		await this.setStateChangedAsync('live.tomorrowKwh', tomorrowData ? tomorrowData.kwh : null, true);
+		await this.setStateChangedAsync(
+			'live.todayJson',
+			JSON.stringify(toJsonSeries(todayData && todayData.series)),
+			true,
+		);
+		await this.setStateChangedAsync(
+			'live.tomorrowJson',
+			JSON.stringify(toJsonSeries(tomorrowData && tomorrowData.series)),
+			true,
+		);
+		await this.setStateChangedAsync('live.powerNow', currentSlotValue(todayData && todayData.series, now), true);
+	}
 
-		const groupResult = await this.checkGroupAsync('admin', 'admin');
-		this.log.info(`check group user admin group admin: ${groupResult}`);
+	/**
+	 * Writes the info.* states after a successful fetch.
+	 *
+	 * @param {import('./lib/pvnodeClient').Forecast} forecast transformed forecast
+	 * @param {import('./lib/pvnodeClient').Quota} quota parsed quota headers
+	 */
+	async writeInfo(forecast, quota) {
+		await this.setState('info.lastFetch', new Date().toISOString(), true);
+		await this.setStateChangedAsync('info.computedAt', forecast.computedAt || '', true);
+		await this.setStateChangedAsync('info.nextPollAt', forecast.nextPollAt || '', true);
+		await this.setStateChangedAsync(
+			'info.requestsRemaining',
+			quota.remaining === null ? '' : String(quota.remaining),
+			true,
+		);
+		await this.setStateChangedAsync('info.lastError', '', true);
+		await this.setStateChangedAsync('info.connection', true, true);
+	}
+
+	/**
+	 * Logs a failed poll, updates info.* and returns the delay until the next attempt.
+	 *
+	 * @param {unknown} err error thrown by fetchForecast
+	 * @returns {Promise<number>} delay in ms
+	 */
+	async handlePollError(err) {
+		const message = err instanceof Error ? err.message : String(err);
+		await this.setStateChangedAsync('info.connection', false, true);
+		await this.setState('info.lastError', message, true);
+
+		const now = Date.now();
+		const minPollMs = computeNextPollDelay({ nextPollAt: null, now, minPollMinutes: this.config.minPollMinutes });
+		if (err instanceof PvnodeApiError) {
+			if (err.quota && err.quota.remaining !== null) {
+				await this.setStateChangedAsync('info.requestsRemaining', String(err.quota.remaining), true);
+			}
+			switch (err.code) {
+				case 'rate_limited': {
+					const until = resetTime(err.quota, now);
+					this.blockedUntil = until;
+					this.log.warn(
+						`${message} - monthly limit reached, next attempt at ${new Date(until).toISOString()}`,
+					);
+					return until - now;
+				}
+				case 'forbidden':
+				case 'not_found':
+					this.log.error(`${message} - please check API key and site ID`);
+					return CONFIG_ERROR_RETRY_MS;
+				default:
+					break;
+			}
+		}
+		this.log.warn(`Live fetch failed: ${message}`);
+		return minPollMs;
+	}
+
+	/**
+	 * Schedules the next live poll (only one timer at a time).
+	 * Long waits are split into chunks of at most MAX_POLL_DELAY_MS, because setTimeout
+	 * cannot handle delays above ~24.8 days; pollLive() re-checks blockedUntil on wake-up.
+	 *
+	 * @param {number} delay delay in ms
+	 */
+	schedulePoll(delay) {
+		if (this.unloading) {
+			return;
+		}
+		delay = Math.min(Math.max(delay, 1000), MAX_POLL_DELAY_MS);
+		if (this.pollTimer) {
+			this.clearTimeout(this.pollTimer);
+		}
+		this.log.debug(`Next live poll in ${Math.round(delay / 60000)} min`);
+		this.pollTimer = this.setTimeout(() => {
+			this.pollTimer = undefined;
+			void this.pollLive();
+		}, delay);
 	}
 
 	/**
@@ -95,76 +239,17 @@ class PvnodeSnow extends utils.Adapter {
 	 */
 	onUnload(callback) {
 		try {
-			// Here you must clear all timeouts or intervals that may still be active
-			// clearTimeout(timeout1);
-			// clearTimeout(timeout2);
-			// ...
-			// clearInterval(interval1);
-
+			this.unloading = true;
+			if (this.pollTimer) {
+				this.clearTimeout(this.pollTimer);
+				this.pollTimer = undefined;
+			}
 			callback();
 		} catch (error) {
 			this.log.error(`Error during unloading: ${error.message}`);
 			callback();
 		}
 	}
-
-	// If you need to react to object changes, uncomment the following block and the corresponding line in the constructor.
-	// You also need to subscribe to the objects with `this.subscribeObjects`, similar to `this.subscribeStates`.
-	// /**
-	//  * Is called if a subscribed object changes
-	//  * @param {string} id
-	//  * @param {ioBroker.Object | null | undefined} obj
-	//  */
-	// onObjectChange(id, obj) {
-	// 	if (obj) {
-	// 		// The object was changed
-	// 		this.log.info(`object ${id} changed: ${JSON.stringify(obj)}`);
-	// 	} else {
-	// 		// The object was deleted
-	// 		this.log.info(`object ${id} deleted`);
-	// 	}
-	// }
-
-	/**
-	 * Is called if a subscribed state changes
-	 *
-	 * @param {string} id - State ID
-	 * @param {ioBroker.State | null | undefined} state - State object
-	 */
-	onStateChange(id, state) {
-		if (state) {
-			// The state was changed
-			this.log.info(`state ${id} changed: ${state.val} (ack = ${state.ack})`);
-
-			if (state.ack === false) {
-				// This is a command from the user (e.g., from the UI or other adapter)
-				// and should be processed by the adapter
-				this.log.info(`User command received for ${id}: ${state.val}`);
-
-				// TODO: Add your control logic here
-			}
-		} else {
-			// The object was deleted or the state value has expired
-			this.log.info(`state ${id} deleted`);
-		}
-	}
-	// If you need to accept messages in your adapter, uncomment the following block and the corresponding line in the constructor.
-	// /**
-	//  * Some message was sent to this instance over message box. Used by email, pushover, text2speech, ...
-	//  * Using this method requires "common.messagebox" property to be set to true in io-package.json
-	//  * @param {ioBroker.Message} obj
-	//  */
-	// onMessage(obj) {
-	// 	if (typeof obj === 'object' && obj.message) {
-	// 		if (obj.command === 'send') {
-	// 			// e.g. send email or pushover or whatever
-	// 			this.log.info('send command');
-
-	// 			// Send response in callback if required
-	// 			if (obj.callback) this.sendTo(obj.from, obj.command, 'Message received', obj.callback);
-	// 		}
-	// 	}
-	// }
 }
 
 if (require.main !== module) {

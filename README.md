@@ -12,7 +12,44 @@
 
 ## pvnode-snow adapter for ioBroker
 
-Describe your project here
+PV forecast from [pvnode](https://pvnode.com) (API v2). The forecast for tomorrow is frozen at a configurable
+time (default 20:00) so that real-time corrections by pvnode (which interpret snow on the modules as clouds)
+no longer spoil the daily curve. Live values are kept for comparison.
+
+PV-Prognose von pvnode (API v2). Die Prognose für morgen wird zu einem konfigurierbaren Zeitpunkt
+(Standard 20:00) eingefroren, damit Echtzeit-Korrekturen von pvnode bei Schnee auf den Modulen die
+Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
+
+### Configuration / Konfiguration
+
+| Field / Feld | Description / Beschreibung | Default |
+|---|---|---|
+| API key | pvnode API key, stored encrypted / verschlüsselt gespeichert | – |
+| Site ID | pvnode site ID | – |
+| Forecast days | `forecast_days` sent to pvnode (1–7) | 2 |
+| Min. poll interval | Lower limit between live requests (min) / Untergrenze zwischen Live-Abrufen | 15 |
+| Min. remaining requests | Live requests pause below this quota / Live-Abrufe pausieren unter diesem Restkontingent | 50 |
+| Snapshot time | Time of the daily snapshot (from phase 3) / Zeitpunkt des Snapshots (ab Phase 3) | 20:00 |
+| InfluxDB instance / future values | Future values for Grafana (from phase 4) / Zukunftswerte für Grafana (ab Phase 4) | – |
+
+The adapter polls at `next_poll_at` recommended by pvnode, but not more often than the minimum interval.
+Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber nie öfter als das Mindestintervall.
+
+### States / Datenpunkte
+
+| State | Type | Description / Beschreibung |
+|---|---|---|
+| `info.connection` | boolean | Last request successful / Letzter Abruf erfolgreich |
+| `info.lastFetch` | string | Time of the last successful fetch (ISO) |
+| `info.computedAt` | string | `computed_at` of the forecast |
+| `info.nextPollAt` | string | `next_poll_at` recommended by pvnode |
+| `info.requestsRemaining` | string | Remaining requests this month (may be `unmetered`) |
+| `info.lastError` | string | Last error or notice / Letzter Fehler oder Hinweis |
+| `live.todayKwh`, `live.tomorrowKwh` | number (kWh) | Forecast energy today / tomorrow |
+| `live.powerNow` | number (W) | Forecast power of the current 15-minute slot |
+| `live.todayJson`, `live.tomorrowJson` | string (JSON) | `[{"ts": <ms>, "w": <W>}, …]` in a 15-minute grid |
+
+`frozen.*`, `active.*` and `control.*` follow in phase 3. / folgen in Phase 3.
 
 ## Developer manual
 This section is intended for the developer. It can be deleted later.
