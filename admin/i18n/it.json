@@ -13,7 +13,7 @@
 	"minRemainingRequests": "Minimum remaining requests",
 	"minRemainingRequests_help": "Live requests stop when the remaining quota falls below this value",
 	"snapshotTime": "Snapshot time (HH:MM)",
-	"snapshotTime_help": "Time at which the forecast for tomorrow is frozen (active from phase 3)",
+	"snapshotTime_help": "Time at which the forecast for tomorrow is frozen",
 	"snapshotTime_invalid": "Please enter a time in the format HH:MM",
 	"influxInstance": "InfluxDB instance",
 	"influxInstance_help": "Instance for future forecast values (active from phase 4)",

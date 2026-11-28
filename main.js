@@ -10,16 +10,33 @@ const { fetchForecast, PvnodeApiError, DEFAULT_TIME_ZONE } = require('./lib/pvno
 const {
 	MAX_POLL_DELAY_MS,
 	todayTomorrow,
-	toJsonSeries,
 	currentSlotValue,
 	computeNextPollDelay,
 	quotaBlockedUntil,
 	resetTime,
 } = require('./lib/forecastUtils');
+const { parseHhMm, nextLocalTime, slotStart, nextQuarterHour, formatLocal } = require('./lib/timeUtils');
+const { dayFromForecast, dayFromStates, reconcileFrozen, needsCatchUpSnapshot } = require('./lib/frozenLogic');
 const { OBJECTS } = require('./lib/stateDefs');
 
 const TIME_ZONE = DEFAULT_TIME_ZONE;
 const CONFIG_ERROR_RETRY_MS = 60 * 60 * 1000;
+const SNAPSHOT_RETRIES = 3;
+const SNAPSHOT_RETRY_MS = 5 * 60 * 1000;
+const DEFAULT_SNAPSHOT_TIME = { hh: 20, mm: 0 };
+const MIDNIGHT = { hh: 0, mm: 0 };
+/**
+ * Fixed-time timers fire this much after the target, so that "now" is surely inside the new
+ * slot / day (Node timers may fire a millisecond early).
+ */
+const TIMER_SLACK_MS = 1000;
+
+/**
+ * @typedef {import('./lib/frozenLogic').Day} Day
+ * @typedef {import('./lib/frozenLogic').FrozenState} FrozenState
+ * @typedef {import('./lib/pvnodeClient').Forecast} Forecast
+ * @typedef {import('./lib/pvnodeClient').Quota} Quota
+ */
 
 class PvnodeSnow extends utils.Adapter {
 	/**
@@ -30,17 +47,32 @@ class PvnodeSnow extends utils.Adapter {
 			...options,
 			name: 'pvnode-snow',
 		});
-		this.pollTimer = undefined;
+		/** @type {Map<string, ioBroker.Timeout | undefined>} */
+		this.timers = new Map();
 		this.unloading = false;
 		this.quotaWarned = false;
 		/** Live polls are not allowed before this time (ms), e.g. quota exhausted. */
 		this.blockedUntil = 0;
-		/** Last successful forecast, kept in memory for the snapshot logic (phase 3). */
+		/** @type {Forecast | null} last successful forecast (all days) */
 		this.lastForecast = null;
+		/** @type {Promise<Forecast> | null} running fetch, shared by callers */
+		this.fetchPromise = null;
+		/** @type {Quota | null} quota of the last successful fetch */
+		this.lastQuota = null;
+		/** @type {FrozenState} */
+		this.frozen = { snapshotAt: '', today: null, tomorrow: null };
+		this.snowMode = false;
+		this.snapshotRunning = false;
+		this.snapshotTime = DEFAULT_SNAPSHOT_TIME;
 
 		this.on('ready', this.onReady.bind(this));
+		this.on('stateChange', this.onStateChange.bind(this));
 		this.on('unload', this.onUnload.bind(this));
 	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Startup
+	// ---------------------------------------------------------------------------------------------
 
 	/**
 	 * Is called when databases are connected and adapter received configuration.
@@ -49,15 +81,33 @@ class PvnodeSnow extends utils.Adapter {
 		await this.setState('info.connection', false, true);
 		await this.createObjects();
 
+		const parsed = parseHhMm(this.config.snapshotTime);
+		if (!parsed) {
+			this.log.warn(`Invalid snapshot time "${this.config.snapshotTime}" - using 20:00`);
+		}
+		this.snapshotTime = parsed || DEFAULT_SNAPSHOT_TIME;
+
+		await this.restoreState();
+
 		const { apiKey, siteId } = this.config;
 		if (!apiKey || !siteId) {
-			const msg = !apiKey ? 'No API key configured' : 'No site ID configured';
-			this.log.error(`${msg} - please check the adapter configuration`);
-			await this.setState('info.lastError', msg, true);
+			await this.note(
+				`${!apiKey ? 'No API key' : 'No site ID'} configured - please check the adapter configuration`,
+				'error',
+			);
 			return;
 		}
 
+		this.subscribeStates('control.*');
+		this.scheduleMidnight();
+		this.scheduleQuarterHour();
+		this.scheduleSnapshot();
+
+		const catchUp = needsCatchUpSnapshot(this.frozen, Date.now(), this.snapshotTime, TIME_ZONE);
 		await this.pollLive();
+		if (catchUp && !this.unloading) {
+			await this.catchUpSnapshot();
+		}
 	}
 
 	/**
@@ -70,18 +120,63 @@ class PvnodeSnow extends utils.Adapter {
 	}
 
 	/**
-	 * Fetches the live forecast, writes live.* / info.* and schedules the next poll.
+	 * Restores snowMode and the frozen forecast from the own states (no API request).
 	 */
-	async pollLive() {
-		const waitMs = this.blockedUntil - Date.now();
-		if (waitMs > 0) {
-			// Still blocked (quota) - only re-arm the timer, do not call the API
-			this.schedulePoll(waitMs);
-			return;
+	async restoreState() {
+		const snow = await this.getStateAsync('control.snowMode');
+		this.snowMode = !!(snow && snow.val);
+		if (!snow || !snow.ack) {
+			await this.setState('control.snowMode', this.snowMode, true);
 		}
-		this.blockedUntil = 0;
 
-		let delay;
+		const val = async id => {
+			const state = await this.getStateAsync(id);
+			return state ? state.val : null;
+		};
+		this.frozen = {
+			snapshotAt: String((await val('frozen.snapshotAt')) || ''),
+			today: dayFromStates(await val('frozen.todayKwh'), await val('frozen.todayJson'), TIME_ZONE),
+			tomorrow: dayFromStates(await val('frozen.tomorrowKwh'), await val('frozen.tomorrowJson'), TIME_ZONE),
+		};
+
+		const { frozen, changed, notes } = reconcileFrozen(this.frozen, Date.now(), TIME_ZONE);
+		notes.forEach(n => this.log.info(n));
+		this.frozen = frozen;
+		if (changed) {
+			await this.writeFrozen();
+		}
+		this.log.info(
+			`Restored: snowMode=${this.snowMode}, frozen today=${this.frozen.today ? this.frozen.today.date : '-'}, ` +
+				`frozen tomorrow=${this.frozen.tomorrow ? this.frozen.tomorrow.date : '-'}`,
+		);
+		await this.updateActive();
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Live fetch
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Fetches the forecast and writes live.*, info.* and dependent states.
+	 * Concurrent callers share one running request.
+	 *
+	 * @returns {Promise<import('./lib/pvnodeClient').Forecast>} the fetched forecast
+	 */
+	fetchLive() {
+		if (!this.fetchPromise) {
+			this.fetchPromise = this.doFetchLive().finally(() => {
+				this.fetchPromise = null;
+			});
+		}
+		return this.fetchPromise;
+	}
+
+	/**
+	 * Performs one fetch (use fetchLive() instead).
+	 *
+	 * @returns {Promise<import('./lib/pvnodeClient').Forecast>} the fetched forecast
+	 */
+	async doFetchLive() {
 		try {
 			const { forecast, quota } = await fetchForecast({
 				apiKey: this.config.apiKey,
@@ -90,71 +185,329 @@ class PvnodeSnow extends utils.Adapter {
 				timeZone: TIME_ZONE,
 			});
 			if (this.unloading) {
-				return;
+				return forecast;
 			}
 			this.lastForecast = forecast;
-			await this.writeLive(forecast);
+			this.lastQuota = quota;
+			this.log.debug(
+				`Fetched forecast for ${Object.keys(forecast.days).length} days, quota remaining ${quota.remaining}`,
+			);
 			await this.writeInfo(forecast, quota);
+			await this.writeLive();
+			await this.ensureFrozenToday();
+			await this.updateActive();
+			return forecast;
+		} catch (err) {
+			if (!this.unloading) {
+				const message = err instanceof Error ? err.message : String(err);
+				await this.setStateChangedAsync('info.connection', false, true);
+				if (err instanceof PvnodeApiError && err.quota && err.quota.remaining !== null) {
+					await this.setStateChangedAsync('info.requestsRemaining', String(err.quota.remaining), true);
+				}
+				const configError =
+					err instanceof PvnodeApiError && (err.code === 'forbidden' || err.code === 'not_found');
+				await this.note(`Fetch failed: ${message}`, configError ? 'error' : 'warn');
+			}
+			throw err;
+		}
+	}
 
-			const now = Date.now();
+	/**
+	 * Regular live poll: fetch and schedule the next poll.
+	 */
+	async pollLive() {
+		if (this.blockedUntil > Date.now()) {
+			// Still blocked (quota) - only re-arm the timer, do not call the API
+			this.scheduleAt('poll', this.blockedUntil, () => this.pollLive());
+			return;
+		}
+		this.blockedUntil = 0;
+
+		const now = Date.now();
+		let target;
+		try {
+			const forecast = await this.fetchLive();
+			const quota = this.lastQuota;
 			const blockedUntil = quotaBlockedUntil(quota, this.config.minRemainingRequests, now);
 			if (blockedUntil !== null) {
 				this.blockedUntil = blockedUntil;
-				delay = blockedUntil - now;
+				target = blockedUntil;
 				if (!this.quotaWarned) {
 					this.log.warn(
-						`Remaining quota ${quota.remaining} is below ${this.config.minRemainingRequests} - pausing live polls until ${new Date(blockedUntil).toISOString()}`,
+						`Remaining quota ${quota ? quota.remaining : '?'} is below ${this.config.minRemainingRequests} - pausing live polls until ${new Date(blockedUntil).toISOString()}`,
 					);
 					this.quotaWarned = true;
 				}
 			} else {
 				this.quotaWarned = false;
-				delay = computeNextPollDelay({
-					nextPollAt: forecast.nextPollAt,
-					now,
-					minPollMinutes: this.config.minPollMinutes,
-				});
+				target =
+					now +
+					computeNextPollDelay({
+						nextPollAt: forecast.nextPollAt,
+						now,
+						minPollMinutes: this.config.minPollMinutes,
+					});
 			}
 		} catch (err) {
 			if (this.unloading) {
 				return;
 			}
-			delay = await this.handlePollError(err);
+			target = now + this.retryDelay(err, now);
 		}
-		this.schedulePoll(delay);
+		this.log.debug(`Next live poll at ${new Date(target).toISOString()}`);
+		this.scheduleAt('poll', target, () => this.pollLive());
 	}
 
 	/**
-	 * Writes the live.* states for today and tomorrow.
+	 * Delay until the next live poll after a failed fetch.
 	 *
-	 * @param {import('./lib/pvnodeClient').Forecast} forecast transformed forecast
+	 * @param {unknown} err error thrown by fetchForecast
+	 * @param {number} now current time
+	 * @returns {number} delay in ms
 	 */
-	async writeLive(forecast) {
-		const now = Date.now();
-		const { today, tomorrow } = todayTomorrow(now, TIME_ZONE);
-		const todayData = forecast.days[today];
-		const tomorrowData = forecast.days[tomorrow];
-		if (!todayData || !tomorrowData) {
-			this.log.warn(`Forecast does not contain ${!todayData ? `today (${today})` : `tomorrow (${tomorrow})`}`);
+	retryDelay(err, now) {
+		if (err instanceof PvnodeApiError) {
+			if (err.code === 'rate_limited') {
+				const until = resetTime(err.quota, now);
+				this.blockedUntil = until;
+				this.log.warn(`Monthly limit reached, next live poll at ${new Date(until).toISOString()}`);
+				return until - now;
+			}
+			if (err.code === 'forbidden' || err.code === 'not_found') {
+				return CONFIG_ERROR_RETRY_MS;
+			}
 		}
+		return computeNextPollDelay({ nextPollAt: null, now, minPollMinutes: this.config.minPollMinutes });
+	}
 
-		await this.setStateChangedAsync('live.todayKwh', todayData ? todayData.kwh : null, true);
-		await this.setStateChangedAsync('live.tomorrowKwh', tomorrowData ? tomorrowData.kwh : null, true);
-		await this.setStateChangedAsync(
-			'live.todayJson',
-			JSON.stringify(toJsonSeries(todayData && todayData.series)),
-			true,
-		);
-		await this.setStateChangedAsync(
-			'live.tomorrowJson',
-			JSON.stringify(toJsonSeries(tomorrowData && tomorrowData.series)),
-			true,
-		);
-		await this.setStateChangedAsync('live.powerNow', currentSlotValue(todayData && todayData.series, now), true);
+	// ---------------------------------------------------------------------------------------------
+	// Snapshot
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Takes a snapshot: fresh fetch, then frozen.tomorrow = forecast for tomorrow.
+	 * Retries up to SNAPSHOT_RETRIES times, then falls back to the last live data.
+	 * Ignores the quota block on purpose (snapshot is attempted even after HTTP 429).
+	 *
+	 * @param {number} [attempt] retry counter (0 = first attempt)
+	 */
+	async takeSnapshot(attempt = 0) {
+		if (attempt === 0) {
+			if (this.snapshotRunning) {
+				this.log.debug('Snapshot already running - request ignored');
+				return;
+			}
+			this.snapshotRunning = true;
+		}
+		try {
+			const forecast = await this.fetchLive();
+			if (this.unloading) {
+				return;
+			}
+			const { tomorrow } = todayTomorrow(Date.now(), TIME_ZONE);
+			const day = dayFromForecast(forecast, tomorrow);
+			if (!day) {
+				throw new Error(`forecast does not contain tomorrow (${tomorrow})`);
+			}
+			await this.freezeTomorrow(day);
+			this.log.info(`Snapshot taken: tomorrow (${tomorrow}) = ${day.kwh} kWh`);
+			this.snapshotRunning = false;
+		} catch (err) {
+			if (this.unloading) {
+				return;
+			}
+			const message = err instanceof Error ? err.message : String(err);
+			if (attempt < SNAPSHOT_RETRIES) {
+				this.log.warn(`Snapshot attempt ${attempt + 1} failed (${message}) - retrying in 5 min`);
+				this.scheduleAt('snapshotRetry', Date.now() + SNAPSHOT_RETRY_MS, () => this.takeSnapshot(attempt + 1));
+				return;
+			}
+			await this.snapshotFallback(message);
+			this.snapshotRunning = false;
+		}
 	}
 
 	/**
-	 * Writes the info.* states after a successful fetch.
+	 * Uses the last successful live data for tomorrow after all snapshot attempts failed.
+	 *
+	 * @param {string} reason last error message
+	 */
+	async snapshotFallback(reason) {
+		const { tomorrow } = todayTomorrow(Date.now(), TIME_ZONE);
+		const day = dayFromForecast(this.lastForecast, tomorrow);
+		const source = this.lastForecast && this.lastForecast.computedAt ? this.lastForecast.computedAt : 'unknown';
+		if (day) {
+			await this.freezeTomorrow(day);
+			await this.note(`Snapshot fetch failed (${reason}) - using live data computed at ${source} for tomorrow`);
+		} else {
+			await this.note(
+				`Snapshot failed (${reason}) and no live data for tomorrow available - frozen tomorrow stays empty`,
+				'error',
+			);
+		}
+	}
+
+	/**
+	 * Catches up a missed snapshot after startup. Reuses the forecast fetched just before, if any.
+	 */
+	async catchUpSnapshot() {
+		const { tomorrow } = todayTomorrow(Date.now(), TIME_ZONE);
+		const day = dayFromForecast(this.lastForecast, tomorrow);
+		if (day) {
+			await this.freezeTomorrow(day);
+			await this.note(`Missed snapshot caught up at startup (tomorrow = ${day.kwh} kWh)`, 'info');
+		} else {
+			// Startup fetch failed - try a regular snapshot with retries
+			await this.takeSnapshot();
+		}
+	}
+
+	/**
+	 * Sets frozen.tomorrow (frozen.today stays untouched) and updates dependent states.
+	 *
+	 * @param {Day} day forecast for tomorrow
+	 */
+	async freezeTomorrow(day) {
+		this.frozen = { ...this.frozen, tomorrow: day, snapshotAt: new Date().toISOString() };
+		await this.writeFrozen();
+		await this.updateActive();
+	}
+
+	/**
+	 * Fills frozen.today from the live forecast if there is no frozen forecast for today
+	 * (first start, or no snapshot was available at midnight).
+	 */
+	async ensureFrozenToday() {
+		const { today } = todayTomorrow(Date.now(), TIME_ZONE);
+		if (this.frozen.today && this.frozen.today.date === today) {
+			return;
+		}
+		const day = dayFromForecast(this.lastForecast, today);
+		if (!day) {
+			return;
+		}
+		this.frozen = { ...this.frozen, today: day };
+		await this.writeFrozen();
+		await this.note(`frozen.today filled from live data (no snapshot available for ${today})`, 'info');
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Midnight and quarter-hour
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Midnight: frozen.today = frozen.tomorrow, frozen.tomorrow empty; live.* switches to the new day.
+	 */
+	async onMidnight() {
+		const { frozen, notes } = reconcileFrozen(this.frozen, Date.now(), TIME_ZONE);
+		notes.forEach(n => this.log.info(n));
+		this.frozen = frozen;
+		await this.writeFrozen();
+		if (this.lastForecast) {
+			await this.writeLive();
+			await this.ensureFrozenToday();
+		}
+		await this.updateActive();
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Writing states
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Returns today/tomorrow of the live forecast.
+	 *
+	 * @returns {{ today: Day|null, tomorrow: Day|null }} live days
+	 */
+	liveDays() {
+		const { today, tomorrow } = todayTomorrow(Date.now(), TIME_ZONE);
+		return {
+			today: dayFromForecast(this.lastForecast, today),
+			tomorrow: dayFromForecast(this.lastForecast, tomorrow),
+		};
+	}
+
+	/**
+	 * Writes kWh and JSON states of one channel (powerNow is written separately).
+	 *
+	 * @param {string} prefix channel id
+	 * @param {{ today: Day|null, tomorrow: Day|null }} days data
+	 */
+	async writeDays(prefix, days) {
+		await this.setStateChangedAsync(`${prefix}.todayKwh`, days.today ? days.today.kwh : null, true);
+		await this.setStateChangedAsync(`${prefix}.tomorrowKwh`, days.tomorrow ? days.tomorrow.kwh : null, true);
+		await this.setStateChangedAsync(
+			`${prefix}.todayJson`,
+			JSON.stringify(days.today ? days.today.series : []),
+			true,
+		);
+		await this.setStateChangedAsync(
+			`${prefix}.tomorrowJson`,
+			JSON.stringify(days.tomorrow ? days.tomorrow.series : []),
+			true,
+		);
+	}
+
+	/**
+	 * Writes live.* from the last forecast.
+	 */
+	async writeLive() {
+		const days = this.liveDays();
+		if (!days.today || !days.tomorrow) {
+			const { today, tomorrow } = todayTomorrow(Date.now(), TIME_ZONE);
+			this.log.warn(`Forecast does not contain ${!days.today ? `today (${today})` : `tomorrow (${tomorrow})`}`);
+		}
+		await this.writeDays('live', days);
+	}
+
+	/**
+	 * Writes frozen.* from memory.
+	 */
+	async writeFrozen() {
+		await this.setStateChangedAsync('frozen.snapshotAt', this.frozen.snapshotAt || '', true);
+		await this.writeDays('frozen', this.frozen);
+	}
+
+	/**
+	 * Writes active.* from the selected source (snowMode ? frozen : live) and all powerNow states.
+	 * Single write path for active.*, called after every change of live, frozen or snowMode.
+	 */
+	async updateActive() {
+		if (this.snowMode) {
+			await this.writeDays('active', this.frozen);
+		} else if (this.lastForecast) {
+			await this.writeDays('active', this.liveDays());
+		}
+		// Without live data (e.g. before the first successful fetch) active.* keeps its stored values
+		await this.writePowerNow();
+	}
+
+	/**
+	 * Writes powerNow of live, frozen and active with ts = start of the current 15-minute slot.
+	 * Always written (not only on change), so running values exactly overwrite pre-written future
+	 * values in InfluxDB.
+	 */
+	async writePowerNow() {
+		const now = Date.now();
+		const ts = slotStart(now);
+		const liveValue = this.lastForecast ? currentSlotValue(this.liveDays().today?.series, now) : null;
+		const frozenValue = currentSlotValue(this.frozen.today?.series, now);
+		const activeValue = this.snowMode ? frozenValue : liveValue;
+		/** @type {Array<[string, number|null]>} */
+		const values = [
+			['live.powerNow', liveValue],
+			['frozen.powerNow', frozenValue],
+			['active.powerNow', activeValue],
+		];
+		for (const [id, val] of values) {
+			if (val !== null) {
+				await this.setState(id, { val, ack: true, ts });
+			}
+		}
+	}
+
+	/**
+	 * Writes the info.* states after a successful fetch. info.lastError is intentionally kept.
 	 *
 	 * @param {import('./lib/pvnodeClient').Forecast} forecast transformed forecast
 	 * @param {import('./lib/pvnodeClient').Quota} quota parsed quota headers
@@ -168,68 +521,147 @@ class PvnodeSnow extends utils.Adapter {
 			quota.remaining === null ? '' : String(quota.remaining),
 			true,
 		);
-		await this.setStateChangedAsync('info.lastError', '', true);
 		await this.setStateChangedAsync('info.connection', true, true);
 	}
 
 	/**
-	 * Logs a failed poll, updates info.* and returns the delay until the next attempt.
+	 * Logs a message and stores it with a local timestamp in info.lastError (never cleared).
 	 *
-	 * @param {unknown} err error thrown by fetchForecast
-	 * @returns {Promise<number>} delay in ms
+	 * @param {string} text message
+	 * @param {'info'|'warn'|'error'} [level] log level
 	 */
-	async handlePollError(err) {
-		const message = err instanceof Error ? err.message : String(err);
-		await this.setStateChangedAsync('info.connection', false, true);
-		await this.setState('info.lastError', message, true);
-
-		const now = Date.now();
-		const minPollMs = computeNextPollDelay({ nextPollAt: null, now, minPollMinutes: this.config.minPollMinutes });
-		if (err instanceof PvnodeApiError) {
-			if (err.quota && err.quota.remaining !== null) {
-				await this.setStateChangedAsync('info.requestsRemaining', String(err.quota.remaining), true);
-			}
-			switch (err.code) {
-				case 'rate_limited': {
-					const until = resetTime(err.quota, now);
-					this.blockedUntil = until;
-					this.log.warn(
-						`${message} - monthly limit reached, next attempt at ${new Date(until).toISOString()}`,
-					);
-					return until - now;
-				}
-				case 'forbidden':
-				case 'not_found':
-					this.log.error(`${message} - please check API key and site ID`);
-					return CONFIG_ERROR_RETRY_MS;
-				default:
-					break;
-			}
-		}
-		this.log.warn(`Live fetch failed: ${message}`);
-		return minPollMs;
+	async note(text, level = 'warn') {
+		this.log[level](text);
+		await this.setState('info.lastError', `${formatLocal(Date.now(), TIME_ZONE)}: ${text}`, true);
 	}
 
 	/**
-	 * Schedules the next live poll (only one timer at a time).
-	 * Long waits are split into chunks of at most MAX_POLL_DELAY_MS, because setTimeout
-	 * cannot handle delays above ~24.8 days; pollLive() re-checks blockedUntil on wake-up.
-	 *
-	 * @param {number} delay delay in ms
+	 * Hook for phase 4: rewrite the future series of active.powerNow in InfluxDB.
 	 */
-	schedulePoll(delay) {
+	async onActiveChanged() {
+		// implemented in phase 4
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// State changes
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Is called if a subscribed state changes
+	 *
+	 * @param {string} id - State ID
+	 * @param {ioBroker.State | null | undefined} state - State object
+	 */
+	onStateChange(id, state) {
+		if (!state || state.ack || this.unloading) {
+			return;
+		}
+		const localId = id.substring(this.namespace.length + 1);
+		if (localId === 'control.snowMode') {
+			this.runSafe('snowMode', async () => {
+				this.snowMode = !!state.val;
+				this.log.info(
+					`Snow mode ${this.snowMode ? 'on - using frozen forecast' : 'off - using live forecast'}`,
+				);
+				await this.setState('control.snowMode', this.snowMode, true);
+				await this.updateActive();
+				await this.onActiveChanged();
+			});
+		} else if (localId === 'control.snapshotNow' && state.val) {
+			this.runSafe('snapshotNow', async () => {
+				await this.setState('control.snapshotNow', false, true);
+				this.log.info('Snapshot requested via control.snapshotNow');
+				await this.takeSnapshot();
+			});
+		}
+	}
+
+	// ---------------------------------------------------------------------------------------------
+	// Timers
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Runs an async task and logs errors instead of producing unhandled rejections.
+	 *
+	 * @param {string} name task name for the log
+	 * @param {() => Promise<void>} fn task
+	 */
+	runSafe(name, fn) {
+		fn().catch(err => {
+			if (!this.unloading) {
+				this.log.error(`${name} failed: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+			}
+		});
+	}
+
+	/**
+	 * Schedules a named timer at an absolute time (replaces an existing timer with the same name).
+	 * Long waits are split into chunks of at most MAX_POLL_DELAY_MS, because setTimeout cannot handle
+	 * delays above ~24.8 days and the clock may drift.
+	 *
+	 * @param {string} name timer name
+	 * @param {number} target time in ms
+	 * @param {() => Promise<void>} fn task
+	 */
+	scheduleAt(name, target, fn) {
 		if (this.unloading) {
 			return;
 		}
-		delay = Math.min(Math.max(delay, 1000), MAX_POLL_DELAY_MS);
-		if (this.pollTimer) {
-			this.clearTimeout(this.pollTimer);
+		this.clearTimer(name);
+		const delay = Math.max(0, target - Date.now());
+		const chunk = Math.min(delay, MAX_POLL_DELAY_MS);
+		this.timers.set(
+			name,
+			this.setTimeout(() => {
+				this.timers.delete(name);
+				if (chunk < delay) {
+					this.scheduleAt(name, target, fn);
+				} else {
+					this.runSafe(name, fn);
+				}
+			}, chunk),
+		);
+	}
+
+	/**
+	 * Clears a named timer.
+	 *
+	 * @param {string} name timer name
+	 */
+	clearTimer(name) {
+		const timer = this.timers.get(name);
+		if (timer) {
+			this.clearTimeout(timer);
 		}
-		this.log.debug(`Next live poll in ${Math.round(delay / 60000)} min`);
-		this.pollTimer = this.setTimeout(() => {
-			this.pollTimer = undefined;
-			void this.pollLive();
-		}, delay);
+		this.timers.delete(name);
+	}
+
+	/** Schedules the daily snapshot. */
+	scheduleSnapshot() {
+		const target = nextLocalTime(Date.now(), this.snapshotTime, TIME_ZONE) + TIMER_SLACK_MS;
+		this.log.debug(`Next snapshot at ${new Date(target).toISOString()}`);
+		this.scheduleAt('snapshot', target, async () => {
+			this.scheduleSnapshot();
+			await this.takeSnapshot();
+		});
+	}
+
+	/** Schedules the midnight shift. */
+	scheduleMidnight() {
+		const target = nextLocalTime(Date.now(), MIDNIGHT, TIME_ZONE) + TIMER_SLACK_MS;
+		this.scheduleAt('midnight', target, async () => {
+			this.scheduleMidnight();
+			await this.onMidnight();
+		});
+	}
+
+	/** Schedules the quarter-hour powerNow update. */
+	scheduleQuarterHour() {
+		const target = nextQuarterHour(Date.now()) + TIMER_SLACK_MS;
+		this.scheduleAt('quarter', target, async () => {
+			this.scheduleQuarterHour();
+			await this.writePowerNow();
+		});
 	}
 
 	/**
@@ -240,9 +672,8 @@ class PvnodeSnow extends utils.Adapter {
 	onUnload(callback) {
 		try {
 			this.unloading = true;
-			if (this.pollTimer) {
-				this.clearTimeout(this.pollTimer);
-				this.pollTimer = undefined;
+			for (const name of [...this.timers.keys()]) {
+				this.clearTimer(name);
 			}
 			callback();
 		} catch (error) {

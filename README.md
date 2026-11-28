@@ -26,10 +26,10 @@ Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 |---|---|---|
 | API key | pvnode API key, stored encrypted / verschlüsselt gespeichert | – |
 | Site ID | pvnode site ID | – |
-| Forecast days | `forecast_days` sent to pvnode (1–7) | 2 |
+| Forecast days | `forecast_days` sent to pvnode (1–7) | 7 |
 | Min. poll interval | Lower limit between live requests (min) / Untergrenze zwischen Live-Abrufen | 15 |
 | Min. remaining requests | Live requests pause below this quota / Live-Abrufe pausieren unter diesem Restkontingent | 50 |
-| Snapshot time | Time of the daily snapshot (from phase 3) / Zeitpunkt des Snapshots (ab Phase 3) | 20:00 |
+| Snapshot time | Time of the daily snapshot / Zeitpunkt des Snapshots | 20:00 |
 | InfluxDB instance / future values | Future values for Grafana (from phase 4) / Zukunftswerte für Grafana (ab Phase 4) | – |
 
 The adapter polls at `next_poll_at` recommended by pvnode, but not more often than the minimum interval.
@@ -48,8 +48,33 @@ Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber ni
 | `live.todayKwh`, `live.tomorrowKwh` | number (kWh) | Forecast energy today / tomorrow |
 | `live.powerNow` | number (W) | Forecast power of the current 15-minute slot |
 | `live.todayJson`, `live.tomorrowJson` | string (JSON) | `[{"ts": <ms>, "w": <W>}, …]` in a 15-minute grid |
+| `control.snowMode` | boolean, writable | Use the frozen forecast for `active.*` / Eingefrorene Prognose für `active.*` verwenden |
+| `control.snapshotNow` | button | Take a snapshot now / Snapshot sofort auslösen |
+| `frozen.snapshotAt` | string | Time of the last snapshot (ISO) |
+| `frozen.*` | | Same states as `live.*`, frozen at the snapshot / wie `live.*`, beim Snapshot eingefroren |
+| `active.*` | | `snowMode ? frozen.* : live.*` |
 
-`frozen.*`, `active.*` and `control.*` follow in phase 3. / folgen in Phase 3.
+`powerNow` is written every 15 minutes with the timestamp of the slot start (xx:00, xx:15, …).
+`powerNow` wird alle 15 Minuten mit dem Zeitstempel des Slot-Beginns geschrieben.
+
+### How it works / Ablauf
+
+- **Snapshot** at the snapshot time (and via `control.snapshotNow`): fresh request, `frozen.tomorrow*` = forecast for
+  tomorrow. On failure 3 retries every 5 minutes, then the last live data is used (noted in `info.lastError`).
+  If the adapter was not running at the snapshot time, the snapshot is caught up at startup.
+- **Midnight**: `frozen.today*` = previous `frozen.tomorrow*`, `frozen.tomorrow*` stays empty until the next snapshot.
+- **Snow mode**: `active.*` switches immediately between frozen and live values.
+- **Restart**: frozen values are restored from the states, no additional request.
+- `info.lastError` is never cleared, it shows the last error or notice with a local timestamp.
+
+- **Snapshot** zur Snapshot-Zeit (und per `control.snapshotNow`): frischer Abruf, `frozen.tomorrow*` = Prognose für
+  morgen. Bei Fehlern 3 Wiederholungen alle 5 Minuten, danach werden die letzten Live-Daten übernommen (Hinweis in
+  `info.lastError`). Lief der Adapter zur Snapshot-Zeit nicht, wird der Snapshot beim Start nachgeholt.
+- **Mitternacht**: `frozen.today*` = bisheriges `frozen.tomorrow*`, `frozen.tomorrow*` bleibt bis zum nächsten
+  Snapshot leer.
+- **Schneemodus**: `active.*` wechselt sofort zwischen eingefrorenen und Live-Werten.
+- **Neustart**: Eingefrorene Werte werden aus den Datenpunkten wiederhergestellt, kein zusätzlicher Abruf.
+- `info.lastError` wird nie geleert und zeigt den letzten Fehler oder Hinweis mit lokalem Zeitstempel.
 
 ## Developer manual
 This section is intended for the developer. It can be deleted later.

@@ -88,7 +88,7 @@
 		"apiKey": "",
 		"siteId": "site_EXAMPLE",
 		"snapshotTime": "20:00",
-		"forecastDays": 2,
+		"forecastDays": 7,
 		"minPollMinutes": 15,
 		"minRemainingRequests": 50,
 		"influxInstance": "",
