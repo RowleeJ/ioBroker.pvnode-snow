@@ -63,7 +63,10 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
 |---|---|---|
 | `apiKey` | Passwort, verschlüsselt | – |
 | `siteId` | Text | leer (muss eingetragen werden) |
-| `snapshotTime` | Uhrzeit HH:MM | `21:00` |
+| `snapshotTime` | Uhrzeit HH:MM (Abend-Snapshot) | `21:00` |
+| `morningSnapshot` | Checkbox: Morgen-Snapshot für heute | `false` |
+| `nightPause` | Checkbox: Live-Abrufe zwischen `snapshotTime` und `morningTime` pausieren | `false` |
+| `morningTime` | Uhrzeit HH:MM: Morgen-Snapshot und Ende der Nachtpause, muss vor `snapshotTime` liegen | `06:00` |
 | `forecastDays` | Zahl 1–7 | `7` |
 | `minPollMinutes` | Zahl, Untergrenze zwischen Live-Abrufen | `15` |
 | `minRemainingRequests` | Live-Abrufe stoppen, wenn Restkontingent darunter fällt | `50` |
@@ -87,7 +90,8 @@ pvnode-snow.0.
 │   ├── powerNow                    (number, W – Prognosewert des aktuellen 15-Min-Slots)
 │   ├── todayJson, tomorrowJson     (string, JSON-Array [{ts, w}] im 15-Min-Raster, ts in ms)
 ├── frozen.                  ← nur beim Snapshot bzw. um Mitternacht
-│   ├── snapshotAt                  (string, Zeitpunkt des Snapshots)
+│   ├── snapshotAt                  (string, Zeitpunkt des Abend-Snapshots)
+│   ├── todaySnapshotAt             (string, Zeitpunkt, an dem frozen.today eingefroren wurde)
 │   ├── todayKwh, tomorrowKwh       (number, kWh)  ← tomorrowKwh nach dem Abend-Snapshot (21:00) ist der Wert fürs Batteriemanagement
 │   ├── powerNow                    (number, W)
 │   ├── todayJson, tomorrowJson     (string)
@@ -102,12 +106,12 @@ und Einheiten.
 
 1. **Live-Abruf**: Beim Start und danach jeweils zu `next_poll_at` (frühestens nach `minPollMinutes`).
    Schreibt `live.*`. Wenn `snowMode` aus ist, auch `active.*`.
-2. **Snapshot** zur `snapshotTime` (und bei `control.snapshotNow`): frischer Abruf, dann
+2. **Snapshot** (Abend-Snapshot) zur `snapshotTime` (und bei `control.snapshotNow`): frischer Abruf, dann
    `frozen.tomorrow*` = Prognose für morgen, `frozen.snapshotAt` setzen. `frozen.today*` wird dabei
-   NICHT verändert. Schlägt der Abruf fehl: bis zu 3 Wiederholungen im Abstand von 5 Minuten, sonst
+   NICHT verändert (nur der optionale Morgen-Snapshot, siehe 11). Schlägt der Abruf fehl: bis zu 3 Wiederholungen im Abstand von 5 Minuten, sonst
    die zuletzt erfolgreichen Live-Daten für morgen übernehmen und in `info.lastError` vermerken.
 3. **Mitternacht (00:00 lokal)**: `frozen.today*` = bisheriges `frozen.tomorrow*`; `frozen.tomorrow*`
-   leeren bis zum nächsten Snapshot.
+   leeren bis zum nächsten Snapshot. `frozen.todaySnapshotAt` = bisheriges `frozen.snapshotAt`.
 4. **powerNow**: Alle 15 Minuten (zur Viertelstunde) aus der jeweiligen JSON-Reihe den Wert des aktuellen
    Slots setzen – für live, frozen und active. So entsteht in InfluxDB/Grafana die Kurve auch ohne
    Zukunftswerte. `powerNow` immer mit dem Zeitstempel des Slots schreiben (`ts` = Slot-Beginn), damit
@@ -125,6 +129,16 @@ und Einheiten.
    `YYYY-MM-DD HH:MM: <Text>`, Lokalzeit). Ob gerade alles läuft, zeigt `info.connection`.
 10. Zeitsteuerung mit `adapter.setTimeout`/`clearTimeout` (bzw. Scheduling, das beim `unload` sauber
    aufgeräumt wird). Keine hängenden Timer.
+11. **Morgen-Snapshot** (optional, `morningSnapshot`) zur `morningTime`: frischer Abruf (ein Abruf von höchstens
+   1 Minute vorher wird wiederverwendet), dann `frozen.today*` = Prognose für heute,
+   `frozen.todaySnapshotAt` setzen. `frozen.tomorrow*` und `frozen.snapshotAt` bleiben unverändert. Bei Fehlern
+   bis zu 3 Wiederholungen im Abstand von 5 Minuten, danach bleibt `frozen.today*` vom Vorabend (Hinweis in
+   `info.lastError`). Wird nach einem Neustart nicht nachgeholt (Prognose könnte schon Schnee-Korrekturen
+   enthalten).
+12. **Nachtpause** (optional, `nightPause`): Live-Abrufe, die zwischen `snapshotTime` und `morningTime` fällig
+   würden, werden auf `morningTime` verschoben. Snapshots, `control.snapshotNow` und der Abruf beim Start sind
+   nicht betroffen. Ist `morningTime` ungültig oder nicht vor `snapshotTime`, bleiben Morgen-Snapshot und
+   Nachtpause aus (Hinweis in `info.lastError`).
 
 ## Grafana / InfluxDB (Phase 4)
 

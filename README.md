@@ -29,7 +29,10 @@ Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 | Forecast days | `forecast_days` sent to pvnode (1–7) | 7 |
 | Min. poll interval | Lower limit between live requests (min) / Untergrenze zwischen Live-Abrufen | 15 |
 | Min. remaining requests | Live requests pause below this quota / Live-Abrufe pausieren unter diesem Restkontingent | 50 |
-| Snapshot time | Time of the daily snapshot / Zeitpunkt des Snapshots | 21:00 |
+| Snapshot time | Time of the daily (evening) snapshot / Zeitpunkt des (Abend-)Snapshots | 21:00 |
+| Morning snapshot | Freeze the forecast for today again at the morning time / Prognose für heute zur Morgenzeit neu einfrieren | off |
+| Night pause | No live requests between snapshot time and morning time / Keine Live-Abrufe zwischen Snapshot-Zeit und Morgenzeit | off |
+| Morning time | Morning snapshot and end of the night pause, before the snapshot time / Morgen-Snapshot und Ende der Nachtpause, vor der Snapshot-Zeit | 06:00 |
 | InfluxDB instance / future values | Future values for Grafana / Zukunftswerte für Grafana | – |
 
 The adapter polls at `next_poll_at` recommended by pvnode, but not more often than the minimum interval.
@@ -50,7 +53,8 @@ Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber ni
 | `live.todayJson`, `live.tomorrowJson` | string (JSON) | `[{"ts": <ms>, "w": <W>}, …]` in a 15-minute grid |
 | `control.snowMode` | boolean, writable | Use the frozen forecast for `active.*` / Eingefrorene Prognose für `active.*` verwenden |
 | `control.snapshotNow` | button | Take a snapshot now / Snapshot sofort auslösen |
-| `frozen.snapshotAt` | string | Time of the last snapshot (ISO) |
+| `frozen.snapshotAt` | string | Time of the last evening snapshot (ISO) / Zeitpunkt des letzten Abend-Snapshots |
+| `frozen.todaySnapshotAt` | string | Time at which `frozen.today*` was frozen (ISO) / Zeitpunkt, an dem `frozen.today*` eingefroren wurde |
 | `frozen.*` | | Same states as `live.*`, frozen at the snapshot / wie `live.*`, beim Snapshot eingefroren |
 | `active.*` | | `snowMode ? frozen.* : live.*` |
 
@@ -84,6 +88,11 @@ das Measurement `pvforecast.0.summary.power` durch `pvnode-snow.0.active.powerNo
   tomorrow. On failure 3 retries every 5 minutes, then the last live data is used (noted in `info.lastError`).
   If the adapter was not running at the snapshot time, the snapshot is caught up at startup.
 - **Midnight**: `frozen.today*` = previous `frozen.tomorrow*`, `frozen.tomorrow*` stays empty until the next snapshot.
+- **Morning snapshot** (optional) at the morning time: fresh request, `frozen.today*` = forecast for today. On failure
+  3 retries every 5 minutes, then the forecast of the evening before is kept. It is not caught up after a restart.
+- **Night pause** (optional): no live requests from the snapshot time until the morning time. Snapshots,
+  `control.snapshotNow` and one request at startup still happen. The live poll at the end of the pause and the
+  morning snapshot share one request.
 - **Snow mode**: `active.*` switches immediately between frozen and live values.
 - **Restart**: frozen values are restored from the states, no additional request.
 - `info.lastError` is never cleared, it shows the last error or notice with a local timestamp.
@@ -93,6 +102,12 @@ das Measurement `pvforecast.0.summary.power` durch `pvnode-snow.0.active.powerNo
   `info.lastError`). Lief der Adapter zur Snapshot-Zeit nicht, wird der Snapshot beim Start nachgeholt.
 - **Mitternacht**: `frozen.today*` = bisheriges `frozen.tomorrow*`, `frozen.tomorrow*` bleibt bis zum nächsten
   Snapshot leer.
+- **Morgen-Snapshot** (optional) zur Morgenzeit: frischer Abruf, `frozen.today*` = Prognose für heute. Bei Fehlern
+  3 Wiederholungen alle 5 Minuten, danach bleibt die Prognose vom Vorabend. Nach einem Neustart wird er nicht
+  nachgeholt.
+- **Nachtpause** (optional): keine Live-Abrufe von der Snapshot-Zeit bis zur Morgenzeit. Snapshots,
+  `control.snapshotNow` und ein Abruf beim Start finden trotzdem statt. Der Live-Abruf am Ende der Pause und der
+  Morgen-Snapshot teilen sich eine Abfrage.
 - **Schneemodus**: `active.*` wechselt sofort zwischen eingefrorenen und Live-Werten.
 - **Neustart**: Eingefrorene Werte werden aus den Datenpunkten wiederhergestellt, kein zusätzlicher Abruf.
 - `info.lastError` wird nie geleert und zeigt den letzten Fehler oder Hinweis mit lokalem Zeitstempel.
