@@ -15,8 +15,14 @@ const {
 	quotaBlockedUntil,
 	resetTime,
 } = require('./lib/forecastUtils');
-const { parseHhMm, nextLocalTime, slotStart, nextQuarterHour, formatLocal } = require('./lib/timeUtils');
-const { dayFromForecast, dayFromStates, reconcileFrozen, needsCatchUpSnapshot } = require('./lib/frozenLogic');
+const { parseHhMm, nextLocalTime, slotStart, nextQuarterHour, formatLocal, isEarlier } = require('./lib/timeUtils');
+const {
+	dayFromForecast,
+	dayFromStates,
+	freezeToday,
+	reconcileFrozen,
+	needsCatchUpSnapshot,
+} = require('./lib/frozenLogic');
 const { OBJECTS } = require('./lib/stateDefs');
 const {
 	forecastSeries,
@@ -32,6 +38,12 @@ const CONFIG_ERROR_RETRY_MS = 60 * 60 * 1000;
 const SNAPSHOT_RETRIES = 3;
 const SNAPSHOT_RETRY_MS = 5 * 60 * 1000;
 const DEFAULT_SNAPSHOT_TIME = { hh: 21, mm: 0 };
+const DEFAULT_MORNING_TIME = { hh: 6, mm: 0 };
+/**
+ * The morning snapshot reuses a forecast fetched at most this long ago (e.g. by the live poll
+ * at the end of the night pause), so that the morning costs only one request.
+ */
+const MORNING_REUSE_MS = 60 * 1000;
 const MIDNIGHT = { hh: 0, mm: 0 };
 /**
  * Fixed-time timers fire this much after the target, so that "now" is surely inside the new
@@ -75,6 +87,13 @@ class PvnodeSnow extends utils.Adapter {
 		this.snowMode = false;
 		this.snapshotRunning = false;
 		this.snapshotTime = DEFAULT_SNAPSHOT_TIME;
+		/** Local morning time: morning snapshot and end of the night pause */
+		this.morningTime = DEFAULT_MORNING_TIME;
+		this.morningSnapshotEnabled = false;
+		this.nightPauseEnabled = false;
+		this.morningSnapshotRunning = false;
+		/** Time of the last successful fetch (ms) */
+		this.lastFetchAt = 0;
 		/** @type {string|null} influxdb instance for future values, null = disabled */
 		this.influxInstance = null;
 		/** @type {Map<string, Map<number, number>>} last values written to InfluxDB per state id (ts -> W) */
@@ -108,6 +127,7 @@ class PvnodeSnow extends utils.Adapter {
 		this.snapshotTime = parsed || DEFAULT_SNAPSHOT_TIME;
 
 		await this.restoreState();
+		await this.setupMorningOptions();
 
 		const { apiKey, siteId } = this.config;
 		if (!apiKey || !siteId) {
@@ -122,6 +142,9 @@ class PvnodeSnow extends utils.Adapter {
 		this.scheduleMidnight();
 		this.scheduleQuarterHour();
 		this.scheduleSnapshot();
+		if (this.morningSnapshotEnabled) {
+			this.scheduleMorningSnapshot();
+		}
 		this.setupInflux();
 
 		const catchUp = needsCatchUpSnapshot(this.frozen, Date.now(), this.snapshotTime, TIME_ZONE);
@@ -129,6 +152,32 @@ class PvnodeSnow extends utils.Adapter {
 		if (catchUp && !this.unloading) {
 			await this.catchUpSnapshot();
 		}
+	}
+
+	/**
+	 * Reads morning snapshot and night pause options. Both need a valid morning time before
+	 * the (evening) snapshot time, otherwise both stay disabled.
+	 */
+	async setupMorningOptions() {
+		const { morningSnapshot, nightPause, morningTime } = this.config;
+		if (!morningSnapshot && !nightPause) {
+			return;
+		}
+		const parsed = parseHhMm(morningTime);
+		if (!parsed || !isEarlier(parsed, this.snapshotTime)) {
+			await this.note(
+				`Invalid morning time "${morningTime}" (must be HH:MM before the snapshot time) - ` +
+					'morning snapshot and night pause are disabled',
+			);
+			return;
+		}
+		this.morningTime = parsed;
+		this.morningSnapshotEnabled = !!morningSnapshot;
+		this.nightPauseEnabled = !!nightPause;
+		this.log.info(
+			`Morning time ${morningTime}: morning snapshot ${this.morningSnapshotEnabled ? 'on' : 'off'}, ` +
+				`night pause ${this.nightPauseEnabled ? 'on' : 'off'}`,
+		);
 	}
 
 	/**
@@ -182,9 +231,14 @@ class PvnodeSnow extends utils.Adapter {
 	 * Fetches the forecast and writes live.*, info.* and dependent states.
 	 * Concurrent callers share one running request.
 	 *
+	 * @param {number} [reuseWithinMs] return the last forecast instead if it was fetched at most this long ago
 	 * @returns {Promise<import('./lib/pvnodeClient').Forecast>} the fetched forecast
 	 */
-	fetchLive() {
+	fetchLive(reuseWithinMs = 0) {
+		if (!this.fetchPromise && this.lastForecast && Date.now() - this.lastFetchAt <= reuseWithinMs) {
+			this.log.debug('Reusing the forecast fetched just before');
+			return Promise.resolve(this.lastForecast);
+		}
 		if (!this.fetchPromise) {
 			this.fetchPromise = this.doFetchLive().finally(() => {
 				this.fetchPromise = null;
@@ -211,6 +265,7 @@ class PvnodeSnow extends utils.Adapter {
 			}
 			this.lastForecast = forecast;
 			this.lastQuota = quota;
+			this.lastFetchAt = Date.now();
 			this.log.debug(
 				`Fetched forecast for ${Object.keys(forecast.days).length} days, quota remaining ${quota.remaining}`,
 			);
@@ -395,6 +450,54 @@ class PvnodeSnow extends utils.Adapter {
 		await this.writeFrozen();
 		await this.updateActive();
 		void this.requestInflux(INFLUX_SERIES);
+	}
+
+	/**
+	 * Morning snapshot: fresh fetch (or the forecast fetched just before), then frozen.today =
+	 * forecast for today. Retries up to SNAPSHOT_RETRIES times; after that frozen.today from the
+	 * evening before is kept. Like the evening snapshot, it ignores the quota block.
+	 *
+	 * @param {number} [attempt] retry counter (0 = first attempt)
+	 */
+	async takeMorningSnapshot(attempt = 0) {
+		if (attempt === 0) {
+			if (this.morningSnapshotRunning) {
+				this.log.debug('Morning snapshot already running - request ignored');
+				return;
+			}
+			this.morningSnapshotRunning = true;
+		}
+		try {
+			const forecast = await this.fetchLive(attempt === 0 ? MORNING_REUSE_MS : 0);
+			if (this.unloading) {
+				return;
+			}
+			const { today } = todayTomorrow(Date.now(), TIME_ZONE);
+			const day = dayFromForecast(forecast, today);
+			if (!day) {
+				throw new Error(`forecast does not contain today (${today})`);
+			}
+			this.frozen = freezeToday(this.frozen, day, new Date().toISOString());
+			await this.writeFrozen();
+			await this.updateActive();
+			void this.requestInflux(INFLUX_SERIES);
+			this.log.info(`Morning snapshot taken: today (${today}) = ${day.kwh} kWh`);
+			this.morningSnapshotRunning = false;
+		} catch (err) {
+			if (this.unloading) {
+				return;
+			}
+			const message = err instanceof Error ? err.message : String(err);
+			if (attempt < SNAPSHOT_RETRIES) {
+				this.log.warn(`Morning snapshot attempt ${attempt + 1} failed (${message}) - retrying in 5 min`);
+				this.scheduleAt('morningSnapshotRetry', Date.now() + SNAPSHOT_RETRY_MS, () =>
+					this.takeMorningSnapshot(attempt + 1),
+				);
+				return;
+			}
+			await this.note(`Morning snapshot failed (${message}) - keeping the frozen forecast for today`);
+			this.morningSnapshotRunning = false;
+		}
 	}
 
 	/**
@@ -783,6 +886,16 @@ class PvnodeSnow extends utils.Adapter {
 		this.scheduleAt('snapshot', target, async () => {
 			this.scheduleSnapshot();
 			await this.takeSnapshot();
+		});
+	}
+
+	/** Schedules the daily morning snapshot. */
+	scheduleMorningSnapshot() {
+		const target = nextLocalTime(Date.now(), this.morningTime, TIME_ZONE) + TIMER_SLACK_MS;
+		this.log.debug(`Next morning snapshot at ${new Date(target).toISOString()}`);
+		this.scheduleAt('morningSnapshot', target, async () => {
+			this.scheduleMorningSnapshot();
+			await this.takeMorningSnapshot();
 		});
 	}
 
