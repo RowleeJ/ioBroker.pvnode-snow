@@ -87,7 +87,7 @@
 	"native": {
 		"apiKey": "",
 		"siteId": "",
-		"snapshotTime": "20:00",
+		"snapshotTime": "21:00",
 		"forecastDays": 7,
 		"minPollMinutes": 15,
 		"minRemainingRequests": 50,

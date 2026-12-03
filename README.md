@@ -13,11 +13,11 @@
 ## pvnode-snow adapter for ioBroker
 
 PV forecast from [pvnode](https://pvnode.com) (API v2). The forecast for tomorrow is frozen at a configurable
-time (default 20:00) so that real-time corrections by pvnode (which interpret snow on the modules as clouds)
+time (default 21:00) so that real-time corrections by pvnode (which interpret snow on the modules as clouds)
 no longer spoil the daily curve. Live values are kept for comparison.
 
 PV-Prognose von pvnode (API v2). Die Prognose für morgen wird zu einem konfigurierbaren Zeitpunkt
-(Standard 20:00) eingefroren, damit Echtzeit-Korrekturen von pvnode bei Schnee auf den Modulen die
+(Standard 21:00) eingefroren, damit Echtzeit-Korrekturen von pvnode bei Schnee auf den Modulen die
 Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 
 ### Configuration / Konfiguration
@@ -29,7 +29,7 @@ Tageskurve nicht verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 | Forecast days | `forecast_days` sent to pvnode (1–7) | 7 |
 | Min. poll interval | Lower limit between live requests (min) / Untergrenze zwischen Live-Abrufen | 15 |
 | Min. remaining requests | Live requests pause below this quota / Live-Abrufe pausieren unter diesem Restkontingent | 50 |
-| Snapshot time | Time of the daily snapshot / Zeitpunkt des Snapshots | 20:00 |
+| Snapshot time | Time of the daily snapshot / Zeitpunkt des Snapshots | 21:00 |
 | InfluxDB instance / future values | Future values for Grafana / Zukunftswerte für Grafana | – |
 
 The adapter polls at `next_poll_at` recommended by pvnode, but not more often than the minimum interval.

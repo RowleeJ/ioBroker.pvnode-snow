@@ -31,7 +31,7 @@ const TIME_ZONE = DEFAULT_TIME_ZONE;
 const CONFIG_ERROR_RETRY_MS = 60 * 60 * 1000;
 const SNAPSHOT_RETRIES = 3;
 const SNAPSHOT_RETRY_MS = 5 * 60 * 1000;
-const DEFAULT_SNAPSHOT_TIME = { hh: 20, mm: 0 };
+const DEFAULT_SNAPSHOT_TIME = { hh: 21, mm: 0 };
 const MIDNIGHT = { hh: 0, mm: 0 };
 /**
  * Fixed-time timers fire this much after the target, so that "now" is surely inside the new
@@ -103,7 +103,7 @@ class PvnodeSnow extends utils.Adapter {
 
 		const parsed = parseHhMm(this.config.snapshotTime);
 		if (!parsed) {
-			this.log.warn(`Invalid snapshot time "${this.config.snapshotTime}" - using 20:00`);
+			this.log.warn(`Invalid snapshot time "${this.config.snapshotTime}" - using 21:00`);
 		}
 		this.snapshotTime = parsed || DEFAULT_SNAPSHOT_TIME;
 

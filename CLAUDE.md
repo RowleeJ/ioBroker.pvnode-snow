@@ -1,7 +1,7 @@
 # Projekt: ioBroker-Adapter `pvnode-snow`
 
 Eigener ioBroker-Adapter für PV-Prognosen von pvnode (API v2). Ziel: Die Prognose wird zu einem
-konfigurierbaren Zeitpunkt (Standard 20:00) eingefroren, damit Echtzeit-Korrekturen von pvnode
+konfigurierbaren Zeitpunkt (Standard 21:00) eingefroren, damit Echtzeit-Korrekturen von pvnode
 (die Schnee auf den Modulen/am Boden fälschlich als Bewölkung interpretieren) die Tageskurve und den
 Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erhalten.
 
@@ -63,7 +63,7 @@ Tagesertrag nicht mehr verschlechtern. Die Live-Werte bleiben zum Vergleich erha
 |---|---|---|
 | `apiKey` | Passwort, verschlüsselt | – |
 | `siteId` | Text | leer (muss eingetragen werden) |
-| `snapshotTime` | Uhrzeit HH:MM | `20:00` |
+| `snapshotTime` | Uhrzeit HH:MM | `21:00` |
 | `forecastDays` | Zahl 1–7 | `7` |
 | `minPollMinutes` | Zahl, Untergrenze zwischen Live-Abrufen | `15` |
 | `minRemainingRequests` | Live-Abrufe stoppen, wenn Restkontingent darunter fällt | `50` |
@@ -88,7 +88,7 @@ pvnode-snow.0.
 │   ├── todayJson, tomorrowJson     (string, JSON-Array [{ts, w}] im 15-Min-Raster, ts in ms)
 ├── frozen.                  ← nur beim Snapshot bzw. um Mitternacht
 │   ├── snapshotAt                  (string, Zeitpunkt des Snapshots)
-│   ├── todayKwh, tomorrowKwh       (number, kWh)  ← tomorrowKwh um 20:00 ist der Wert fürs Batteriemanagement
+│   ├── todayKwh, tomorrowKwh       (number, kWh)  ← tomorrowKwh nach dem Abend-Snapshot (21:00) ist der Wert fürs Batteriemanagement
 │   ├── powerNow                    (number, W)
 │   ├── todayJson, tomorrowJson     (string)
 └── active.                  ← snowMode ? frozen : live
