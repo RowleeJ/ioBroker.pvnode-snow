@@ -15,7 +15,15 @@ const {
 	quotaBlockedUntil,
 	resetTime,
 } = require('./lib/forecastUtils');
-const { parseHhMm, nextLocalTime, slotStart, nextQuarterHour, formatLocal, isEarlier } = require('./lib/timeUtils');
+const {
+	parseHhMm,
+	nextLocalTime,
+	slotStart,
+	nextQuarterHour,
+	formatLocal,
+	isEarlier,
+	deferPastWindow,
+} = require('./lib/timeUtils');
 const {
 	dayFromForecast,
 	dayFromStates,
@@ -296,7 +304,7 @@ class PvnodeSnow extends utils.Adapter {
 	async pollLive() {
 		if (this.blockedUntil > Date.now()) {
 			// Still blocked (quota) - only re-arm the timer, do not call the API
-			this.scheduleAt('poll', this.blockedUntil, () => this.pollLive());
+			this.scheduleAt('poll', this.deferForNightPause(this.blockedUntil), () => this.pollLive());
 			return;
 		}
 		this.blockedUntil = 0;
@@ -332,8 +340,27 @@ class PvnodeSnow extends utils.Adapter {
 			}
 			target = now + this.retryDelay(err, now);
 		}
+		target = this.deferForNightPause(target);
 		this.log.debug(`Next live poll at ${new Date(target).toISOString()}`);
 		this.scheduleAt('poll', target, () => this.pollLive());
+	}
+
+	/**
+	 * Moves a poll time inside the night pause (snapshot time until morning time) to its end.
+	 * Snapshots and control.snapshotNow are not affected, they fetch directly.
+	 *
+	 * @param {number} target planned poll time (ms)
+	 * @returns {number} poll time (ms)
+	 */
+	deferForNightPause(target) {
+		if (!this.nightPauseEnabled) {
+			return target;
+		}
+		const deferred = deferPastWindow(target, this.snapshotTime, this.morningTime, TIME_ZONE);
+		if (deferred !== target) {
+			this.log.debug(`Night pause: live polls paused until ${new Date(deferred).toISOString()}`);
+		}
+		return deferred;
 	}
 
 	/**
