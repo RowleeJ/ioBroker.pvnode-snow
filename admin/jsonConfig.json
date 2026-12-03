@@ -86,6 +86,42 @@
 					"lg": 2,
 					"xl": 2
 				},
+				"morningSnapshot": {
+					"type": "checkbox",
+					"label": "morningSnapshot",
+					"help": "morningSnapshot_help",
+					"newLine": true,
+					"xs": 12,
+					"sm": 6,
+					"md": 6,
+					"lg": 4,
+					"xl": 4
+				},
+				"nightPause": {
+					"type": "checkbox",
+					"label": "nightPause",
+					"help": "nightPause_help",
+					"xs": 12,
+					"sm": 6,
+					"md": 6,
+					"lg": 4,
+					"xl": 4
+				},
+				"morningTime": {
+					"type": "text",
+					"label": "morningTime",
+					"help": "morningTime_help",
+					"hidden": "!data.morningSnapshot && !data.nightPause",
+					"validator": "!(data.morningSnapshot || data.nightPause) || (/^([01]\\d|2[0-3]):[0-5]\\d$/.test(data.morningTime) && data.morningTime < data.snapshotTime)",
+					"validatorErrorText": "morningTime_invalid",
+					"validatorNoSaveOnError": true,
+					"newLine": true,
+					"xs": 12,
+					"sm": 6,
+					"md": 4,
+					"lg": 2,
+					"xl": 2
+				},
 				"influxInstance": {
 					"type": "instance",
 					"label": "influxInstance",

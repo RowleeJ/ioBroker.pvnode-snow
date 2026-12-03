@@ -71,7 +71,7 @@ class PvnodeSnow extends utils.Adapter {
 		/** @type {Quota | null} quota of the last successful fetch */
 		this.lastQuota = null;
 		/** @type {FrozenState} */
-		this.frozen = { snapshotAt: '', today: null, tomorrow: null };
+		this.frozen = { snapshotAt: '', todaySnapshotAt: '', today: null, tomorrow: null };
 		this.snowMode = false;
 		this.snapshotRunning = false;
 		this.snapshotTime = DEFAULT_SNAPSHOT_TIME;
@@ -156,6 +156,7 @@ class PvnodeSnow extends utils.Adapter {
 		};
 		this.frozen = {
 			snapshotAt: String((await val('frozen.snapshotAt')) || ''),
+			todaySnapshotAt: String((await val('frozen.todaySnapshotAt')) || ''),
 			today: dayFromStates(await val('frozen.todayKwh'), await val('frozen.todayJson'), TIME_ZONE),
 			tomorrow: dayFromStates(await val('frozen.tomorrowKwh'), await val('frozen.tomorrowJson'), TIME_ZONE),
 		};
@@ -409,7 +410,7 @@ class PvnodeSnow extends utils.Adapter {
 		if (!day) {
 			return;
 		}
-		this.frozen = { ...this.frozen, today: day };
+		this.frozen = { ...this.frozen, today: day, todaySnapshotAt: new Date().toISOString() };
 		await this.writeFrozen();
 		await this.note(`frozen.today filled from live data (no snapshot available for ${today})`, 'info');
 	}
@@ -489,6 +490,7 @@ class PvnodeSnow extends utils.Adapter {
 	 */
 	async writeFrozen() {
 		await this.setStateChangedAsync('frozen.snapshotAt', this.frozen.snapshotAt || '', true);
+		await this.setStateChangedAsync('frozen.todaySnapshotAt', this.frozen.todaySnapshotAt || '', true);
 		await this.writeDays('frozen', this.frozen);
 	}
 
