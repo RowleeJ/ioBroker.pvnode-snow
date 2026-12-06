@@ -122,27 +122,29 @@ describe('adapter smoke test (fake clock, fake API, fake InfluxDB)', () => {
 		expect(influx()).to.have.lengthOf(0);
 	});
 
-	it('snowMode: active series switches to frozen values when they differ from live', async () => {
-		// make frozen differ: double the frozen tomorrow series in memory, as if pvnode had changed meanwhile
+	it('snowMode: active series uses frozen today, but live values from tomorrow on', async () => {
+		// make frozen differ from live, as if pvnode had changed the forecast meanwhile
+		const bump = day => ({ ...day, series: day.series.map(p => ({ ts: p.ts, w: p.w * 2 + 1 })) });
 		adapter.frozen = {
 			...adapter.frozen,
-			tomorrow: {
-				...adapter.frozen.tomorrow,
-				series: adapter.frozen.tomorrow.series.map(p => ({ ts: p.ts, w: p.w * 2 + 1 })),
-			},
+			today: bump(adapter.frozen.today),
+			tomorrow: bump(adapter.frozen.tomorrow),
 		};
 		adapter.emit('stateChange', 'pvnode-snow.0.control.snowMode', { val: false, ack: false });
 		await clock.tickAsync(10);
 		env.messages.length = 0;
 		adapter.emit('stateChange', 'pvnode-snow.0.control.snowMode', { val: true, ack: false });
 		await clock.tickAsync(10);
+		// active.tomorrow* always follows the live forecast, frozen.tomorrow* keeps the snapshot
+		expect(v('active.tomorrowJson')).to.equal(v('live.tomorrowJson'));
+		expect(v('active.tomorrowJson')).to.not.equal(JSON.stringify(adapter.frozen.tomorrow.series));
 		expect(influx()).to.have.lengthOf(1);
 		const msg = influxFor('active')[0].message;
-		// only tomorrow's 96 slots differ from what was written before
-		expect(msg.state).to.have.lengthOf(96);
-		expect(msg.state[0].ts).to.equal(at('2026-11-28T23:00:00Z'));
-		const expected = adapter.frozen.tomorrow.series.map(p => ({ ts: p.ts, val: p.w }));
-		expect(msg.state.map(s => ({ ts: s.ts, val: s.val }))).to.deep.equal(expected);
+		// only the remaining 16 slots of today (20:00-23:45 local) differ from what was written before
+		expect(msg.state).to.have.lengthOf(16);
+		expect(msg.state[0].ts).to.equal(at('2026-11-28T19:00:00Z'));
+		expect(msg.state.at(-1).ts).to.equal(at('2026-11-28T22:45:00Z'));
+		expect(msg.state.every(s => s.val === 1)).to.equal(true);
 	});
 
 	it('midnight: frozen shifts, live switches to the new day', async () => {
@@ -153,6 +155,10 @@ describe('adapter smoke test (fake clock, fake API, fake InfluxDB)', () => {
 		expect(v('live.todayKwh')).to.equal(42.34);
 		expect(v('live.tomorrowKwh')).to.equal(27.88);
 		expect(v('active.todayKwh')).to.equal(42.34);
+		// snow mode is on: frozen tomorrow is empty until the evening snapshot, active shows the live value
+		expect(v('control.snowMode')).to.equal(true);
+		expect(v('active.tomorrowKwh')).to.equal(27.88);
+		expect(JSON.parse(v('active.tomorrowJson'))).to.have.lengthOf(96);
 	});
 
 	it('restart after the snapshot: frozen restored, no extra request', async () => {

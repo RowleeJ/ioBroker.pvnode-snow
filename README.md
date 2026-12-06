@@ -56,7 +56,7 @@ Der Adapter ruft zum von pvnode empfohlenen Zeitpunkt `next_poll_at` ab, aber ni
 | `frozen.snapshotAt` | string | Time of the last evening snapshot (ISO) / Zeitpunkt des letzten Abend-Snapshots |
 | `frozen.todaySnapshotAt` | string | Time at which `frozen.today*` was frozen (ISO) / Zeitpunkt, an dem `frozen.today*` eingefroren wurde |
 | `frozen.*` | | Same states as `live.*`, frozen at the snapshot / wie `live.*`, beim Snapshot eingefroren |
-| `active.*` | | `snowMode ? frozen.* : live.*` |
+| `active.*` | | Today / heute: `snowMode ? frozen : live`; tomorrow / morgen: always live / immer live |
 
 `powerNow` is written every 15 minutes with the timestamp of the slot start (xx:00, xx:15, …).
 `powerNow` wird alle 15 Minuten mit dem Zeitstempel des Slot-Beginns geschrieben.
@@ -69,7 +69,7 @@ ioBroker.pvforecast does with `summary.power`. The measurements are
 
 - `pvnode-snow.0.live.powerNow` – live forecast
 - `pvnode-snow.0.frozen.powerNow` – frozen today/tomorrow, live values from the day after tomorrow
-- `pvnode-snow.0.active.powerNow` – `snowMode ? frozen : live`
+- `pvnode-snow.0.active.powerNow` – today `snowMode ? frozen : live`, live values from tomorrow
 
 Values are written from the current 15-minute slot onwards; the past is not changed, so switching the snow mode
 only changes the future. Logging does not have to be enabled for these states. To switch an existing Grafana
@@ -93,7 +93,8 @@ das Measurement `pvforecast.0.summary.power` durch `pvnode-snow.0.active.powerNo
 - **Night pause** (optional): no live requests from the snapshot time until the morning time. Snapshots,
   `control.snapshotNow` and one request at startup still happen. The live poll at the end of the pause and the
   morning snapshot share one request.
-- **Snow mode**: `active.*` switches immediately between frozen and live values.
+- **Snow mode**: `active.today*` switches immediately between frozen and live values. `active.tomorrow*` always
+  shows the live forecast, the evening snapshot for tomorrow stays in `frozen.tomorrow*`.
 - **Restart**: frozen values are restored from the states, no additional request.
 - `info.lastError` is never cleared, it shows the last error or notice with a local timestamp.
 
@@ -108,7 +109,8 @@ das Measurement `pvforecast.0.summary.power` durch `pvnode-snow.0.active.powerNo
 - **Nachtpause** (optional): keine Live-Abrufe von der Snapshot-Zeit bis zur Morgenzeit. Snapshots,
   `control.snapshotNow` und ein Abruf beim Start finden trotzdem statt. Der Live-Abruf am Ende der Pause und der
   Morgen-Snapshot teilen sich eine Abfrage.
-- **Schneemodus**: `active.*` wechselt sofort zwischen eingefrorenen und Live-Werten.
+- **Schneemodus**: `active.today*` wechselt sofort zwischen eingefrorenen und Live-Werten. `active.tomorrow*`
+  zeigt immer die Live-Prognose, der Abend-Snapshot für morgen bleibt in `frozen.tomorrow*`.
 - **Neustart**: Eingefrorene Werte werden aus den Datenpunkten wiederhergestellt, kein zusätzlicher Abruf.
 - `info.lastError` wird nie geleert und zeigt den letzten Fehler oder Hinweis mit lokalem Zeitstempel.
 

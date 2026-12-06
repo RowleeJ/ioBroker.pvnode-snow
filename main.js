@@ -584,23 +584,20 @@ class PvnodeSnow extends utils.Adapter {
 
 	/**
 	 * Writes kWh and JSON states of one channel (powerNow is written separately).
+	 * A day that is undefined (not null) is skipped and keeps its stored values.
 	 *
 	 * @param {string} prefix channel id
-	 * @param {{ today: Day|null, tomorrow: Day|null }} days data
+	 * @param {{ today?: Day|null, tomorrow?: Day|null }} days data
 	 */
 	async writeDays(prefix, days) {
-		await this.setStateChangedAsync(`${prefix}.todayKwh`, days.today ? days.today.kwh : null, true);
-		await this.setStateChangedAsync(`${prefix}.tomorrowKwh`, days.tomorrow ? days.tomorrow.kwh : null, true);
-		await this.setStateChangedAsync(
-			`${prefix}.todayJson`,
-			JSON.stringify(days.today ? days.today.series : []),
-			true,
-		);
-		await this.setStateChangedAsync(
-			`${prefix}.tomorrowJson`,
-			JSON.stringify(days.tomorrow ? days.tomorrow.series : []),
-			true,
-		);
+		for (const key of /** @type {const} */ (['today', 'tomorrow'])) {
+			const day = days[key];
+			if (day === undefined) {
+				continue;
+			}
+			await this.setStateChangedAsync(`${prefix}.${key}Kwh`, day ? day.kwh : null, true);
+			await this.setStateChangedAsync(`${prefix}.${key}Json`, JSON.stringify(day ? day.series : []), true);
+		}
 	}
 
 	/**
@@ -625,16 +622,18 @@ class PvnodeSnow extends utils.Adapter {
 	}
 
 	/**
-	 * Writes active.* from the selected source (snowMode ? frozen : live) and all powerNow states.
+	 * Writes active.* (today: snowMode ? frozen : live, tomorrow: always live) and all powerNow states.
 	 * Single write path for active.*, called after every change of live, frozen or snowMode.
 	 */
 	async updateActive() {
-		if (this.snowMode) {
-			await this.writeDays('active', this.frozen);
-		} else if (this.lastForecast) {
-			await this.writeDays('active', this.liveDays());
-		}
-		// Without live data (e.g. before the first successful fetch) active.* keeps its stored values
+		// Without live data (e.g. before the first successful fetch) the live parts keep their stored values
+		const live = this.lastForecast ? this.liveDays() : { today: undefined, tomorrow: undefined };
+		// Only today is frozen in active.*: tomorrow is not affected by pvnode's real-time corrections yet,
+		// so it always follows the live forecast (frozen.tomorrow* keeps the evening snapshot).
+		await this.writeDays('active', {
+			today: this.snowMode ? this.frozen.today : live.today,
+			tomorrow: live.tomorrow,
+		});
 		await this.writePowerNow();
 	}
 
@@ -765,10 +764,15 @@ class PvnodeSnow extends utils.Adapter {
 			return;
 		}
 		const id = `${this.namespace}.${channel}.powerNow`;
-		const useFrozen = channel === 'frozen' || (channel === 'active' && this.snowMode);
-		const series = useFrozen
-			? composeFrozenSeries(this.frozen, this.lastForecast)
-			: forecastSeries(this.lastForecast);
+		let series;
+		if (channel === 'frozen') {
+			series = composeFrozenSeries(this.frozen, this.lastForecast);
+		} else if (channel === 'active' && this.snowMode) {
+			// active: frozen today only, live values from tomorrow on (see updateActive)
+			series = composeFrozenSeries({ ...this.frozen, tomorrow: null }, this.lastForecast);
+		} else {
+			series = forecastSeries(this.lastForecast);
+		}
 		const fromTs = slotStart(Date.now());
 
 		const written = this.influxWritten.get(id) || new Map();

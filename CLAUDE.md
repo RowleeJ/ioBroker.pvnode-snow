@@ -95,7 +95,7 @@ pvnode-snow.0.
 │   ├── todayKwh, tomorrowKwh       (number, kWh)  ← tomorrowKwh nach dem Abend-Snapshot (21:00) ist der Wert fürs Batteriemanagement
 │   ├── powerNow                    (number, W)
 │   ├── todayJson, tomorrowJson     (string)
-└── active.                  ← snowMode ? frozen : live
+└── active.                  ← today: snowMode ? frozen : live; tomorrow: immer live
     ├── todayKwh, tomorrowKwh, powerNow, todayJson, tomorrowJson
 ```
 
@@ -124,7 +124,10 @@ und Einheiten.
    Ausnahme: Startet der Adapter nach der `snapshotTime` und es gibt keinen Snapshot für morgen, wird der
    Snapshot sofort nachgeholt.
 8. **Nur heute und morgen werden eingefroren.** Für die Tage ab übermorgen (Zukunftsreihe in InfluxDB)
-   kommen in `frozen` und `active` die Live-Werte.
+   kommen in `frozen` die Live-Werte, ebenso für morgen, solange `frozen.tomorrow` leer ist.
+   **`active` übernimmt im snowMode nur `frozen.today`**; `active.tomorrow*` und die Zukunftsreihe von
+   `active.powerNow` ab morgen zeigen immer die Live-Werte (morgen ist von den Echtzeit-Korrekturen noch nicht
+   betroffen). `frozen.tomorrow*` behält den Abend-Snapshot (Wert fürs Batteriemanagement).
 9. **`info.lastError`** wird nie geleert, nur durch neue Fehler/Hinweise überschrieben (Format
    `YYYY-MM-DD HH:MM: <Text>`, Lokalzeit). Ob gerade alles läuft, zeigt `info.connection`.
 10. Zeitsteuerung mit `adapter.setTimeout`/`clearTimeout` (bzw. Scheduling, das beim `unload` sauber
@@ -160,7 +163,8 @@ So macht es pvforecast (geprüft im Quellcode `main.js`, `addToInfluxDB`, github
 Umsetzung bei uns (wenn `writeFutureToInflux` aktiv und `influxInstance` gesetzt):
 - Die komplette 15-Min-Reihe aller gelieferten Tage (bis 7) als Zukunftswerte schreiben, getrennt für
   `live.powerNow`, `frozen.powerNow` und `active.powerNow` (die gleichen IDs, die `powerNow` laufend schreibt).
-  `frozen` = eingefroren für heute/morgen, Live-Werte ab übermorgen. In Grafana `pvforecast.0.summary.power`
+  `frozen` = eingefroren für heute/morgen, Live-Werte ab übermorgen. `active` im snowMode = eingefroren für
+  heute, Live-Werte ab morgen. In Grafana `pvforecast.0.summary.power`
   durch `pvnode-snow.0.active.powerNow` ersetzen.
 - Zeitstempel = Slot-Beginn in ms (siehe Logik 4), damit laufende Werte die Zukunftswerte exakt überschreiben.
 - Bei snowMode-Wechsel die Reihe von `active.powerNow` sofort neu schreiben.
